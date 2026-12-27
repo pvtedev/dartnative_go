@@ -271,7 +271,7 @@ After adding or updating any `DN-PATCH` in `tool/d4rtgen_ast.dart`:
 
 ### 6.1 When running inside the automated GitHub bot
 
-The GitHub Actions workflow handles `git checkout -b`, `git commit`, `git push origin`, and `gh pr create --repo "<fork>"`. Your job is to:
+The GitHub Actions workflow handles `git checkout -b`, `.patch` recovery export (`dn-release-bot-patch-<run_id>`), `git commit`, `git push origin`, and `gh pr create --repo "<fork>"`. Your job is to:
 
 1. Leave the working tree clean of temporary files (never modify `opencode.json`).
 2. Write a concise Markdown summary to `.dn_bot_pr_summary.md` containing:
@@ -281,6 +281,8 @@ The GitHub Actions workflow handles `git checkout -b`, `git commit`, `git push o
    - **Bridge Regeneration**: which modules were regenerated (full vs selective)
    - **Issues Fixed & Post-Fixes Added**: every `DN-PATCH` added/updated in `tool/d4rtgen_ast.dart` and any host-code/test fixes, with root cause
    - **Verification**: exact `dn analyze` and `dn test` outcomes
+
+> **Resumed repair runs (`resume_run_id`):** When invoked in repair/resume mode, the saved `.patch` from the prior run is already applied to the working tree along with `analyze.log` / `test.log`. Do **NOT** redo the whole SDK/plugin upgrade from scratch — jump directly to fixing the remaining errors, encoding any generated-bridge fixes as `DN-PATCH` in `tool/d4rtgen_ast.dart`, re-verifying, and updating `.dn_bot_pr_summary.md`.
 
 ### 6.2 When running manually in a forked repository
 

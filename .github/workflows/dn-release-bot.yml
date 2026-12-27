@@ -6,13 +6,16 @@ name: DartNative Release & Plugin Bot
 #   3. Run OpenCode CLI (`@dn-release-bridge-updater`) with JSON-stream live
 #      progress reporting to `bot/dn-status` (`status.json` + `status.md`)
 #   4. Verify `dn analyze` (0 errors) and `run_dn_host_tests.py` (+ 1 repair pass)
-#   5. Commit to a new branch and open a Pull Request STRICTLY against THIS
+#   5. Always export a downloadable `.patch` + `resume_meta.json` artifact so
+#      changes can be fetched locally or resumed (`resume_run_id`) without
+#      starting from scratch if verification, commit, push, or PR creation fails
+#   6. Commit to a new branch and open a Pull Request STRICTLY against THIS
 #      fork's base branch (never upstream — merging to origin/upstream is manual).
 #
 # Live progress listener:
 #   python3 .github/scripts/watch_bot_run.py --repo <fork-owner>/<fork-repo>
 #
-# See docs/dn_release_bot.md for fork secrets, variables, and permissions setup.
+# See docs/dn_release_bot.md for setup, patch recovery, and resume usage.
 
 on:
   schedule:
@@ -46,12 +49,27 @@ on:
         default: false
         type: boolean
       dry_run:
-        description: "Run updates and verification without pushing a PR branch or creating a PR"
+        description: "Run updates and verification without pushing a PR branch or creating a PR (still exports .patch)"
         required: false
         default: false
         type: boolean
+      resume_run_id:
+        description: "Resume from a previous run ID's saved .patch artifact instead of running from scratch"
+        required: false
+        default: ""
+        type: string
+      resume_mode:
+        description: "When resume_run_id is set: auto (publish if verified else repair), publish_only, or repair_and_publish"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - publish_only
+          - repair_and_publish
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
 
@@ -92,11 +110,19 @@ jobs:
           INPUT_TARGET_DN: ${{ inputs.target_dn_release }}
           INPUT_FORCE: ${{ inputs.force_run }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_RESUME_RUN_ID: ${{ inputs.resume_run_id }}
+          INPUT_RESUME_MODE: ${{ inputs.resume_mode }}
         run: |
           set -euo pipefail
           upstream_repo="${INPUT_UPSTREAM_REPO:-${VAR_UPSTREAM_REPO:-crazidev/dartnative_go}}"
           upstream_branch="${INPUT_UPSTREAM_BRANCH:-${VAR_UPSTREAM_BRANCH:-main}}"
           fork_base_branch="${VAR_FORK_BASE_BRANCH:-${DEFAULT_BRANCH:-main}}"
+          resume_run_id="$(echo "${INPUT_RESUME_RUN_ID:-}" | tr -d '[:space:]')"
+          resume_mode="${INPUT_RESUME_MODE:-auto}"
+          is_resume="false"
+          if [ -n "$resume_run_id" ]; then
+            is_resume="true"
+          fi
 
           echo "upstream_repo=$upstream_repo" >> "$GITHUB_OUTPUT"
           echo "upstream_branch=$upstream_branch" >> "$GITHUB_OUTPUT"
@@ -104,11 +130,17 @@ jobs:
           echo "target_dn_release=$INPUT_TARGET_DN" >> "$GITHUB_OUTPUT"
           echo "force_run=${INPUT_FORCE:-false}" >> "$GITHUB_OUTPUT"
           echo "dry_run=${INPUT_DRY_RUN:-false}" >> "$GITHUB_OUTPUT"
+          echo "resume_run_id=$resume_run_id" >> "$GITHUB_OUTPUT"
+          echo "resume_mode=$resume_mode" >> "$GITHUB_OUTPUT"
+          echo "is_resume=$is_resume" >> "$GITHUB_OUTPUT"
 
           echo "Fork repo:        ${GITHUB_REPOSITORY}"
           echo "Fork base branch: ${fork_base_branch}"
           echo "Upstream source:  ${upstream_repo}@${upstream_branch}"
           echo "Dry run:          ${INPUT_DRY_RUN:-false}"
+          if [ "$is_resume" = "true" ]; then
+            echo "Resume run ID:    ${resume_run_id} (mode=${resume_mode})"
+          fi
 
       - name: Check out fork repository
         uses: actions/checkout@v4
@@ -124,6 +156,7 @@ jobs:
           UPSTREAM_BRANCH: ${{ steps.cfg.outputs.upstream_branch }}
           FORK_BASE_BRANCH: ${{ steps.cfg.outputs.fork_base_branch }}
           DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+          IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
         run: |
           set -euo pipefail
           python3 .github/scripts/bot_progress.py emit \
@@ -152,7 +185,7 @@ jobs:
               git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
             fi
 
-            if [ "$DRY_RUN" != "true" ]; then
+            if [ "$DRY_RUN" != "true" ] && [ "$IS_RESUME" != "true" ]; then
               git push origin "HEAD:${FORK_BASE_BRANCH}" || \
                 echo "::warning::Could not push synced ${FORK_BASE_BRANCH} to origin (branch protection?). Continuing on update branch."
             fi
@@ -170,8 +203,70 @@ jobs:
             --pct 5 \
             --msg "Synced base at ${base_sha:0:7} from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
 
+      - name: Restore saved .patch bundle (resume mode)
+        id: resume
+        if: steps.cfg.outputs.is_resume == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          RESUME_RUN_ID: ${{ steps.cfg.outputs.resume_run_id }}
+          RESUME_MODE: ${{ steps.cfg.outputs.resume_mode }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step discover_updates \
+            --status started \
+            --pct 15 \
+            --msg "Downloading saved .patch artifact from run ${RESUME_RUN_ID}"
+
+          rm -rf /tmp/dn-resume
+          mkdir -p /tmp/dn-resume
+          gh run download "$RESUME_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "dn-release-bot-patch-${RESUME_RUN_ID}" \
+            --dir /tmp/dn-resume
+
+          python3 .github/scripts/patch_resume.py apply \
+            --in-dir /tmp/dn-resume \
+            --github-output "$GITHUB_OUTPUT"
+
+          bot_branch="$(grep '^bot_branch=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
+          verify_passed="$(grep '^verify_passed=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
+          summary_line="$(grep '^summary_line=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
+
+          if [ -z "$bot_branch" ]; then
+            bot_branch="bot/dn-update-resume-${RESUME_RUN_ID}"
+            echo "bot_branch=$bot_branch" >> "$GITHUB_OUTPUT"
+          fi
+          git checkout -B "$bot_branch"
+
+          needs_repair="true"
+          if [ "$RESUME_MODE" = "publish_only" ]; then
+            needs_repair="false"
+          elif [ "$RESUME_MODE" = "auto" ] && [ "$verify_passed" = "true" ]; then
+            needs_repair="false"
+          fi
+          echo "needs_repair=$needs_repair" >> "$GITHUB_OUTPUT"
+          echo "Resume branch: $bot_branch (prev_verified=$verify_passed, mode=$RESUME_MODE -> needs_repair=$needs_repair)"
+
+          if [ "$needs_repair" = "false" ]; then
+            python3 .github/scripts/bot_progress.py emit \
+              --step verify_suite \
+              --status done \
+              --pct 92 \
+              --branch "$bot_branch" \
+              --msg "Restored verified patch from run ${RESUME_RUN_ID}; skipping directly to PR publish"
+          else
+            python3 .github/scripts/bot_progress.py emit \
+              --step fix_and_postfix \
+              --status started \
+              --pct 70 \
+              --branch "$bot_branch" \
+              --msg "Restored patch from run ${RESUME_RUN_ID} (${summary_line}); preparing repair pass"
+          fi
+
       - name: Resolve DartNative SDK cache key
         id: cache-inputs
+        if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
         run: |
           set -euo pipefail
           sdk_sha="$(curl -fsSL --retry 3 --retry-all-errors "$DN_SDK_URL.sha256" | cut -d' ' -f1)"
@@ -179,6 +274,7 @@ jobs:
 
       - name: Cache DartNative SDK
         id: cache-dn-sdk
+        if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
         uses: actions/cache@v4
         with:
           path: ~/zero
@@ -187,6 +283,7 @@ jobs:
             dn-bot-sdk-${{ runner.os }}-
 
       - name: Cache pub packages
+        if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.pub-cache
@@ -195,9 +292,12 @@ jobs:
             dn-bot-pub-${{ runner.os }}-
 
       - name: Install latest DartNative SDK (dn)
+        if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
         env:
           CACHE_HIT: ${{ steps.cache-dn-sdk.outputs.cache-hit }}
           DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
+          IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
+          RESUME_DN_LATEST: ${{ steps.resume.outputs.dn_latest }}
         run: |
           set -euo pipefail
           python3 .github/scripts/bot_progress.py emit \
@@ -220,6 +320,14 @@ jobs:
             echo "::warning::DN_LICENSE_KEY is not set; running with the free demo token."
           fi
 
+          if [ "$IS_RESUME" = "true" ]; then
+            if [ -n "${RESUME_DN_LATEST:-}" ]; then
+              dn use "$RESUME_DN_LATEST" || true
+            fi
+            dn pub get
+            dn precache --linux
+          fi
+
           dn_ver="$(dn --version 2>&1 | grep -m1 '^DartNative ' || dn --version 2>&1 | tail -n1 || true)"
           echo "$dn_ver"
           dn releases || true
@@ -232,6 +340,7 @@ jobs:
 
       - name: Check for new DartNative releases and plugin updates
         id: check
+        if: steps.cfg.outputs.is_resume != 'true'
         env:
           TARGET_DN_RELEASE: ${{ steps.cfg.outputs.target_dn_release }}
           FORCE_RUN: ${{ steps.cfg.outputs.force_run }}
@@ -282,7 +391,7 @@ jobs:
 
       - name: Create update branch
         id: branch
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true'
         env:
           BRANCH_SUFFIX: ${{ steps.check.outputs.branch_suffix }}
         run: |
@@ -304,7 +413,9 @@ jobs:
             --msg "Created branch ${branch_name}; installing OpenCode CLI"
 
       - name: Install OpenCode CLI
-        if: steps.check.outputs.should_run == 'true'
+        if: >-
+          (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true') ||
+          (steps.cfg.outputs.is_resume == 'true' && steps.resume.outputs.needs_repair == 'true')
         run: |
           set -euo pipefail
           if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
@@ -320,7 +431,9 @@ jobs:
 
       - name: Configure OpenCode for CI
         id: opencode-cfg
-        if: steps.check.outputs.should_run == 'true'
+        if: >-
+          (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true') ||
+          (steps.cfg.outputs.is_resume == 'true' && steps.resume.outputs.needs_repair == 'true')
         env:
           INPUT_MODEL: ${{ inputs.model }}
           VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
@@ -376,12 +489,6 @@ jobs:
             echo "Free fallback models: $fallbacks"
           fi
 
-          # Create ephemeral CI override under .opencode/opencode.json (higher
-          # precedence than root opencode.json):
-          # - disables the macOS local dartnative MCP path from root opencode.json
-          # - auto-allows skills
-          # - denies `git push` and `gh pr` so the workflow deterministically
-          #   owns pushing to the fork and creating fork-only PRs.
           mkdir -p .opencode
           cat > .opencode/opencode.json <<'EOF'
           {
@@ -410,7 +517,7 @@ jobs:
             --msg "${oc_ver} ready with model ${model}"
 
       - name: Run OpenCode AI bot to update SDK, plugins, bridges, and post-fixes
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true'
         env:
           OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
           OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
@@ -459,7 +566,7 @@ jobs:
 
       - name: Verify analyzer and host test suite (pass 1)
         id: verify1
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true'
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -510,11 +617,15 @@ jobs:
             --pct 92 \
             --msg "Independent dn analyze (0 errors) and host tests passed"
 
-      - name: Run OpenCode repair pass if verification failed
-        if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
+      - name: Run OpenCode repair pass (failed verification or resumed repair)
+        if: >-
+          (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure') ||
+          (steps.cfg.outputs.is_resume == 'true' && steps.resume.outputs.needs_repair == 'true')
         env:
           OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
           OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
+          RESUME_RUN_ID: ${{ steps.cfg.outputs.resume_run_id }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -527,19 +638,21 @@ jobs:
             --step fix_and_postfix \
             --status progress \
             --pct 78 \
-            --msg "Starting OpenCode repair pass from analyze.log / test.log"
+            --msg "Starting OpenCode repair pass (resumed=${IS_RESUME}) from analyze.log / test.log"
 
-          cat > .dn_bot_repair_prompt.txt <<'EOF'
-          Independent CI verification failed after your first pass.
-          Load @dn-release-bridge-updater (and references/post_fix_patterns.md), inspect analyze.log and test.log in the workspace root, and fix every remaining analyzer error or test failure.
+          cat > .dn_bot_repair_prompt.txt <<EOF
+          You are running a targeted repair pass (resumed from run=${RESUME_RUN_ID:-current}).
+          The prior update changes are ALREADY applied to the working tree — do NOT re-run the entire SDK/plugin upgrade from scratch unless a specific module needs regeneration.
 
-          Emit `[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=80 MSG=<short summary>` before each fix/re-run.
+          Load @dn-release-bridge-updater (and references/post_fix_patterns.md), inspect analyze.log and test.log (or run \`dn analyze\` and \`python3 .github/scripts/run_dn_host_tests.py test/\` if logs are absent), and fix every remaining analyzer error or test failure.
+
+          Emit \`[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=80 MSG=<short summary>\` before each fix/re-run.
 
           Remember:
-          - Any fix to generated `lib/src/interpreter/ast/*.b.dart` files MUST be added as an alias-agnostic, idempotent DN-PATCH in `tool/d4rtgen_ast.dart` and verified by re-running `dart run tool/d4rtgen_ast.dart`.
-          - Re-run `dn analyze` (0 `error •` lines) and `python3 .github/scripts/run_dn_host_tests.py test/` until green.
-          - Update `.dn_bot_pr_summary.md` with the additional fixes applied.
-          - Do NOT touch `opencode.json`, do NOT commit, push, or create a PR.
+          - Any fix to generated \`lib/src/interpreter/ast/*.b.dart\` files MUST be added as an alias-agnostic, idempotent DN-PATCH in \`tool/d4rtgen_ast.dart\` and verified by re-running \`dart run tool/d4rtgen_ast.dart\`.
+          - Re-run \`dn analyze\` (0 \`error •\` lines) and \`python3 .github/scripts/run_dn_host_tests.py test/\` until green.
+          - Update \`.dn_bot_pr_summary.md\` with the additional fixes applied.
+          - Do NOT touch \`opencode.json\`, do NOT commit, push, or create a PR.
           EOF
 
           python3 .github/scripts/bot_progress.py run-opencode \
@@ -552,7 +665,10 @@ jobs:
             --publish-interval 10
 
       - name: Final verification gate (pass 2)
-        if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
+        id: verify2
+        if: >-
+          (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure') ||
+          (steps.cfg.outputs.is_resume == 'true' && steps.resume.outputs.needs_repair == 'true')
         run: |
           set -euo pipefail
           python3 .github/scripts/bot_progress.py emit \
@@ -582,12 +698,23 @@ jobs:
             --pct 92 \
             --msg "Final verification gate passed (0 analyzer errors, all host tests green)"
 
-      - name: Clean up ephemeral CI files
-        if: always() && steps.check.outputs.should_run == 'true'
+      - name: Clean up ephemeral CI files and export recovery .patch bundle
+        id: export-patch
+        if: always() && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
+        env:
+          BASE_SHA: ${{ steps.sync.outputs.base_sha }}
+          IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name || steps.resume.outputs.bot_branch }}
+          SUMMARY_LINE: ${{ steps.check.outputs.summary_line || steps.resume.outputs.summary_line }}
+          DN_CURRENT: ${{ steps.check.outputs.dn_current || steps.resume.outputs.dn_current }}
+          DN_LATEST: ${{ steps.check.outputs.dn_latest || steps.resume.outputs.dn_latest }}
+          VERIFY1_OUTCOME: ${{ steps.verify1.outcome }}
+          VERIFY2_OUTCOME: ${{ steps.verify2.outcome }}
+          RESUME_VERIFIED: ${{ steps.resume.outputs.verify_passed }}
+          RESUME_NEEDS_REPAIR: ${{ steps.resume.outputs.needs_repair }}
         run: |
           set -euo pipefail
-          # Preserve reports/logs in /tmp for PR body & artifact upload, keep tree clean.
-          mkdir -p /tmp/dn-bot-artifacts
+          mkdir -p /tmp/dn-bot-artifacts /tmp/dn-bot-patch
           for f in \
             update_report.md \
             update_report.json \
@@ -596,14 +723,15 @@ jobs:
             opencode-repair.log \
             opencode-repair.events.jsonl \
             analyze.log \
-            test.log \
-            .dn_bot_pr_summary.md; do
+            test.log; do
             if [ -f "$f" ]; then
               cp "$f" "/tmp/dn-bot-artifacts/$f"
+              cp "$f" "/tmp/dn-bot-patch/$f"
             fi
           done
           if [ -f .dn_bot_pr_summary.md ]; then
             cp .dn_bot_pr_summary.md /tmp/dn-bot-artifacts/pr_summary.md
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-patch/pr_summary.md
           fi
           if [ -f /tmp/dn-bot-progress.json ]; then
             cp /tmp/dn-bot-progress.json /tmp/dn-bot-artifacts/dn-bot-progress.json
@@ -625,16 +753,42 @@ jobs:
             .dn_bot_repair_prompt.txt
           git checkout -- opencode.json 2>/dev/null || true
 
+          verify_flag=()
+          if [ "$VERIFY1_OUTCOME" = "success" ] || [ "$VERIFY2_OUTCOME" = "success" ]; then
+            verify_flag=(--verify-passed)
+          elif [ "$IS_RESUME" = "true" ] && [ "$RESUME_NEEDS_REPAIR" = "false" ] && [ "$RESUME_VERIFIED" = "true" ]; then
+            verify_flag=(--verify-passed)
+          fi
+
+          pr_title="chore(deps): ${SUMMARY_LINE:-DartNative & plugin bridge refresh}"
+          if [ "${SUMMARY_LINE:-}" = "No updates found" ]; then
+            pr_title="chore(deps): DartNative & plugin bridge refresh"
+          fi
+
+          python3 .github/scripts/patch_resume.py export \
+            --out-dir /tmp/dn-bot-patch \
+            --base-sha "$BASE_SHA" \
+            --bot-branch "$BOT_BRANCH" \
+            --summary-line "${SUMMARY_LINE:-}" \
+            --pr-title "$pr_title" \
+            --dn-current "${DN_CURRENT:-}" \
+            --dn-latest "${DN_LATEST:-}" \
+            "${verify_flag[@]}"
+
       - name: Commit, push to fork, and open fork-only Pull Request
-        if: steps.check.outputs.should_run == 'true' && steps.cfg.outputs.dry_run != 'true'
+        id: publish
+        if: >-
+          (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true') &&
+          steps.cfg.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           FORK_BASE_BRANCH: ${{ steps.cfg.outputs.fork_base_branch }}
           UPSTREAM_REPO: ${{ steps.cfg.outputs.upstream_repo }}
           UPSTREAM_BRANCH: ${{ steps.cfg.outputs.upstream_branch }}
-          BOT_BRANCH: ${{ steps.branch.outputs.name }}
-          SUMMARY_LINE: ${{ steps.check.outputs.summary_line }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name || steps.resume.outputs.bot_branch }}
+          SUMMARY_LINE: ${{ steps.check.outputs.summary_line || steps.resume.outputs.summary_line }}
+          RESUME_RUN_ID: ${{ steps.cfg.outputs.resume_run_id }}
         run: |
           set -euo pipefail
           python3 .github/scripts/bot_progress.py emit \
@@ -656,7 +810,6 @@ jobs:
           fi
 
           git add -A
-          # Double-check no scratch files accidentally got staged.
           git reset -- \
             .opencode \
             update_report.md \
@@ -676,8 +829,8 @@ jobs:
             exit 0
           fi
 
-          pr_title="chore(deps): ${SUMMARY_LINE}"
-          if [ "$SUMMARY_LINE" = "No updates found" ]; then
+          pr_title="chore(deps): ${SUMMARY_LINE:-DartNative & plugin bridge refresh}"
+          if [ "${SUMMARY_LINE:-}" = "No updates found" ]; then
             pr_title="chore(deps): DartNative & plugin bridge refresh"
           fi
 
@@ -697,6 +850,7 @@ jobs:
             if echo "$push_out" | grep -qi "workflows.*permission"; then
               echo "::warning::Default GITHUB_TOKEN cannot push .github/workflows/* edits. Saving workflow DN_RELEASE diff to the PR body and retrying without .github/workflows/* (set BOT_GITHUB_TOKEN with workflows:write to push workflow updates automatically)."
               git diff HEAD~1 HEAD -- .github/workflows/ > /tmp/dn-bot-artifacts/workflow_pin_patch.diff || true
+              cp /tmp/dn-bot-artifacts/workflow_pin_patch.diff /tmp/dn-bot-patch/workflow_pin_patch.diff 2>/dev/null || true
               git checkout HEAD~1 -- .github/workflows/
               git commit --amend --no-edit
               workflow_deferred=true
@@ -708,6 +862,9 @@ jobs:
 
           {
             echo "> **Fork-only automated PR** — Targets \`${GITHUB_REPOSITORY}\` (\`${FORK_BASE_BRANCH}\`) only. Merging back to upstream (\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`) is manual."
+            if [ -n "${RESUME_RUN_ID:-}" ]; then
+              echo "> Resumed from saved patch artifact of run \`${RESUME_RUN_ID}\`."
+            fi
             echo ""
             if [ "$workflow_deferred" = "true" ] && [ -s /tmp/dn-bot-artifacts/workflow_pin_patch.diff ]; then
               echo "> [!IMPORTANT]"
@@ -779,24 +936,45 @@ jobs:
             echo "- Target: \`${GITHUB_REPOSITORY}@${FORK_BASE_BRANCH}\` (upstream merge to \`${UPSTREAM_REPO}\` is manual)"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Finalize live status on dry-run or failure
-        if: always() && steps.check.outputs.should_run == 'true'
+      - name: Finalize live status and print .patch / resume instructions
+        if: always() && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
         env:
           JOB_STATUS: ${{ job.status }}
           DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name || steps.resume.outputs.bot_branch }}
         run: |
           set -euo pipefail
+          if [ -s /tmp/dn-bot-patch/dn-bot-changes.patch ]; then
+            {
+              echo "### Recovery Patch & Resume (No Need to Re-Run From Scratch)"
+              echo ""
+              echo "Artifact: \`dn-release-bot-patch-${GITHUB_RUN_ID}\`"
+              echo ""
+              echo "**Resume in GitHub Actions (fix remaining issues or retry PR publish directly):**"
+              echo '```sh'
+              echo "gh workflow run dn-release-bot.yml --repo ${GITHUB_REPOSITORY} -f resume_run_id=${GITHUB_RUN_ID} -f resume_mode=auto"
+              echo '```'
+              echo ""
+              echo "**Or fetch & apply locally:**"
+              echo '```sh'
+              echo "gh run download ${GITHUB_RUN_ID} --repo ${GITHUB_REPOSITORY} -n dn-release-bot-patch-${GITHUB_RUN_ID} -D /tmp/dn-patch"
+              echo "git checkout -B ${BOT_BRANCH:-bot/dn-update} && git apply --3way /tmp/dn-patch/dn-bot-changes.patch"
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           if [ "$JOB_STATUS" = "success" ] && [ "$DRY_RUN" = "true" ]; then
             python3 .github/scripts/bot_progress.py emit \
               --step publish_pr \
               --status skipped \
               --pct 100 \
               --run-status success \
-              --msg "Dry run succeeded (PR creation skipped)"
+              --msg "Dry run succeeded (.patch saved in dn-release-bot-patch-${GITHUB_RUN_ID})"
           elif [ "$JOB_STATUS" != "success" ]; then
             python3 .github/scripts/bot_progress.py emit \
               --run-status "$JOB_STATUS" \
-              --action "Workflow finished with status: ${JOB_STATUS}" \
+              --action "Failed (${JOB_STATUS}); .patch saved in dn-release-bot-patch-${GITHUB_RUN_ID} — resume with resume_run_id=${GITHUB_RUN_ID}" \
               --ok false
           fi
           if [ -f /tmp/dn-bot-progress.json ]; then
@@ -804,8 +982,17 @@ jobs:
             cp /tmp/dn-bot-progress.json /tmp/dn-bot-artifacts/dn-bot-progress.json
           fi
 
+      - name: Upload recovery .patch bundle
+        if: always() && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: dn-release-bot-patch-${{ github.run_id }}
+          path: /tmp/dn-bot-patch/
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Upload bot logs and reports
-        if: always() && steps.check.outputs.should_run == 'true'
+        if: always() && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: dn-release-bot-logs-${{ github.run_id }}

@@ -99,6 +99,52 @@ python3 .github/scripts/watch_bot_run.py --repo <fork-owner>/<fork-repo>
 
 ---
 
+## Recovery `.patch` & Resuming Without Starting From Scratch
+
+Every run exports a **`dn-release-bot-patch-<run_id>`** artifact (retained 30 days) containing:
+- `dn-bot-changes.patch` — complete binary-safe patch of all SDK, plugin, bridge, and `DN-PATCH` edits
+- `resume_meta.json` — branch name, summary, target SDK version, and whether verification already passed
+- `pr_summary.md`, `update_report.md`, `analyze.log`, `test.log`, and `workflow_pin_patch.diff` (if any)
+
+### Resume directly in GitHub Actions (no full re-run)
+
+- **Auto mode** (skips OpenCode/tests and jumps straight to commit → push → fork PR if verification already passed; otherwise runs a targeted repair pass + verification + PR):
+  ```sh
+  gh workflow run dn-release-bot.yml \
+    --repo <fork-owner>/<fork-repo> \
+    -f resume_run_id=<run_id> \
+    -f resume_mode=auto
+  ```
+- **Publish only (~25 seconds)** — retry commit/push/fork PR after fixing permissions or branch settings:
+  ```sh
+  gh workflow run dn-release-bot.yml \
+    --repo <fork-owner>/<fork-repo> \
+    -f resume_run_id=<run_id> \
+    -f resume_mode=publish_only
+  ```
+- **Repair and publish** — apply the saved `.patch` and run OpenCode only to fix remaining analyzer/test failures (optionally switching `--model`), then verify and open the fork PR:
+  ```sh
+  gh workflow run dn-release-bot.yml \
+    --repo <fork-owner>/<fork-repo> \
+    -f resume_run_id=<run_id> \
+    -f resume_mode=repair_and_publish
+  ```
+
+### Or fetch and commit the `.patch` locally
+
+```sh
+gh run download <run_id> \
+  --repo <fork-owner>/<fork-repo> \
+  -n dn-release-bot-patch-<run_id> \
+  -D /tmp/dn-patch
+git checkout -b bot/dn-update-manual
+git apply --3way /tmp/dn-patch/dn-bot-changes.patch
+git add -A && git commit -m "chore(deps): apply dn-release-bot patch"
+git push -u origin bot/dn-update-manual
+```
+
+---
+
 ## Merging Back to Upstream (Manual)
 
 1. Review the bot's PR on your fork (`<fork-owner>/<fork-repo>`), verify the `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, and merge it into the fork's `main`.
