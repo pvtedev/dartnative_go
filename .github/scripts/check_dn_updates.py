@@ -466,12 +466,7 @@ def build_report(
                 and name not in tracked_plugins
                 and name not in CORE_PACKAGES
             ):
-                ver = (
-                    item.get("version")
-                    or item.get("latestVersion")
-                    or item.get("latest_version")
-                    or "unknown"
-                )
+                ver = extract_latest_from_pub_api(item) or "unknown"
                 new_plugins.append(
                     {
                         "name": name,
@@ -504,17 +499,12 @@ def build_report(
 
         # From dartpub.dev catalog
         cat_item = catalog_by_name.get(name)
-        if cat_item:
-            cat_ver = (
-                cat_item.get("version")
-                or cat_item.get("latestVersion")
-                or cat_item.get("latest_version")
-            )
-            if cat_ver and not is_prerelease(str(cat_ver)):
-                candidates.append((str(cat_ver), "dartpub.dev catalog"))
+        cat_ver = extract_latest_from_pub_api(cat_item) if cat_item else None
+        if cat_ver and not is_prerelease(cat_ver):
+            candidates.append((cat_ver, "dartpub.dev catalog"))
 
-        # Direct registry query for non-catalog packages (community or missing from catalog)
-        if not offline and not cat_item:
+        # Direct registry query for non-catalog packages or if catalog lacked a version
+        if not offline and not cat_ver:
             reg_ver, reg_src, reg_err = query_registry_version(name, host_url)
             if reg_ver and not is_prerelease(reg_ver):
                 candidates.append((reg_ver, reg_src))
@@ -545,7 +535,10 @@ def build_report(
                 }
             )
 
-    has_updates = bool(dn_changed or dn_pin_drift or plugin_updates or new_plugins)
+    # Trigger automated runs only for SDK releases, pin drift, or tracked plugin
+    # updates. Untracked new plugins are always reported in the markdown summary
+    # without causing every 3-day cron to re-fire indefinitely.
+    has_updates = bool(dn_changed or dn_pin_drift or plugin_updates)
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     if dn_changed and dn_latest:
