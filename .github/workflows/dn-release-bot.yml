@@ -1,0 +1,553 @@
+name: DartNative Release & Plugin Bot
+
+# Runs every 3 days (or on manual dispatch) in a forked repository to:
+#   1. Pull the latest upstream `main` from `crazidev/dartnative_go`
+#   2. Check for new DartNative (`dn`) SDK releases and plugin updates/discoveries
+#   3. Run OpenCode CLI (`@dn-release-bridge-updater`) to update dependencies,
+#      sync version pins & SUPPORTED_PLUGINS.md, regenerate AST bridges, fix any
+#      issues, and add durable DN-PATCH post-fixes in tool/d4rtgen_ast.dart
+#   4. Verify `dn analyze` (0 errors) and `dn test test/`
+#   5. Commit to a new branch and open a Pull Request STRICTLY against THIS
+#      fork's base branch (never upstream — merging to origin/upstream is manual).
+#
+# See docs/dn_release_bot.md for fork secrets, variables, and permissions setup.
+
+on:
+  schedule:
+    # Every 3 days at 06:00 UTC
+    - cron: "0 6 */3 * *"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream repo to pull from (default: vars.UPSTREAM_REPO or crazidev/dartnative_go)"
+        required: false
+        default: ""
+        type: string
+      upstream_branch:
+        description: "Upstream branch to sync from (default: vars.UPSTREAM_BRANCH or main)"
+        required: false
+        default: ""
+        type: string
+      target_dn_release:
+        description: "Optional explicit DartNative SDK version to target (empty = latest stable)"
+        required: false
+        default: ""
+        type: string
+      model:
+        description: "Optional OpenCode model override in provider/model format (default: vars.OPENCODE_MODEL)"
+        required: false
+        default: ""
+        type: string
+      force_run:
+        description: "Run OpenCode even if the pre-check finds no new releases or plugin updates"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Run updates and verification without pushing a branch or creating a PR"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dn-release-bot-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  DN_SDK_URL: https://cdn.dartnative.com/dn_infra/sdk/latest/dn-sdk.tar.gz
+  # Lock `gh` to the current (fork) repository so PRs can NEVER target upstream.
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  update:
+    name: Check DN release & plugins, regenerate bridges (OpenCode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Scheduled runs are intended for the fork repo; skip scheduled execution on
+    # the upstream repo unless explicitly enabled via vars.ENABLE_DN_RELEASE_BOT.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.repository != 'crazidev/dartnative_go' ||
+      vars.ENABLE_DN_RELEASE_BOT == 'true'
+
+    steps:
+      - name: Resolve configuration
+        id: cfg
+        env:
+          INPUT_UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          VAR_UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO }}
+          INPUT_UPSTREAM_BRANCH: ${{ inputs.upstream_branch }}
+          VAR_UPSTREAM_BRANCH: ${{ vars.UPSTREAM_BRANCH }}
+          VAR_FORK_BASE_BRANCH: ${{ vars.FORK_BASE_BRANCH }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TARGET_DN: ${{ inputs.target_dn_release }}
+          INPUT_FORCE: ${{ inputs.force_run }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          upstream_repo="${INPUT_UPSTREAM_REPO:-${VAR_UPSTREAM_REPO:-crazidev/dartnative_go}}"
+          upstream_branch="${INPUT_UPSTREAM_BRANCH:-${VAR_UPSTREAM_BRANCH:-main}}"
+          fork_base_branch="${VAR_FORK_BASE_BRANCH:-${DEFAULT_BRANCH:-main}}"
+
+          echo "upstream_repo=$upstream_repo" >> "$GITHUB_OUTPUT"
+          echo "upstream_branch=$upstream_branch" >> "$GITHUB_OUTPUT"
+          echo "fork_base_branch=$fork_base_branch" >> "$GITHUB_OUTPUT"
+          echo "target_dn_release=$INPUT_TARGET_DN" >> "$GITHUB_OUTPUT"
+          echo "force_run=${INPUT_FORCE:-false}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${INPUT_DRY_RUN:-false}" >> "$GITHUB_OUTPUT"
+
+          echo "Fork repo:        ${GITHUB_REPOSITORY}"
+          echo "Fork base branch: ${fork_base_branch}"
+          echo "Upstream source:  ${upstream_repo}@${upstream_branch}"
+          echo "Dry run:          ${INPUT_DRY_RUN:-false}"
+
+      - name: Check out fork repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.fork_base_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Sync fork base branch from upstream main
+        id: sync
+        env:
+          UPSTREAM_REPO: ${{ steps.cfg.outputs.upstream_repo }}
+          UPSTREAM_BRANCH: ${{ steps.cfg.outputs.upstream_branch }}
+          FORK_BASE_BRANCH: ${{ steps.cfg.outputs.fork_base_branch }}
+          DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name "dn-release-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "$UPSTREAM_REPO" != "$GITHUB_REPOSITORY" ]; then
+            upstream_url="https://github.com/${UPSTREAM_REPO}.git"
+            if git remote get-url upstream >/dev/null 2>&1; then
+              git remote set-url upstream "$upstream_url"
+            else
+              git remote add upstream "$upstream_url"
+            fi
+            # Defense-in-depth: prevent anything from ever pushing to upstream.
+            git remote set-url --push upstream no_push
+
+            git fetch upstream "$UPSTREAM_BRANCH"
+            echo "Merging upstream/${UPSTREAM_BRANCH} into local ${FORK_BASE_BRANCH}..."
+            if ! git merge --ff-only "upstream/${UPSTREAM_BRANCH}" 2>/dev/null; then
+              git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+            fi
+
+            if [ "$DRY_RUN" != "true" ]; then
+              git push origin "HEAD:${FORK_BASE_BRANCH}" || \
+                echo "::warning::Could not push synced ${FORK_BASE_BRANCH} to origin (branch protection?). Continuing on update branch."
+            fi
+          else
+            echo "Running directly in ${UPSTREAM_REPO}; skipping upstream remote sync."
+          fi
+
+          base_sha="$(git rev-parse HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "Base HEAD after sync: $base_sha"
+
+      - name: Resolve DartNative SDK cache key
+        id: cache-inputs
+        run: |
+          set -euo pipefail
+          sdk_sha="$(curl -fsSL --retry 3 --retry-all-errors "$DN_SDK_URL.sha256" | cut -d' ' -f1)"
+          echo "sdk=$sdk_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache DartNative SDK
+        id: cache-dn-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/zero
+          key: dn-bot-sdk-${{ runner.os }}-${{ steps.cache-inputs.outputs.sdk }}
+          restore-keys: |
+            dn-bot-sdk-${{ runner.os }}-
+
+      - name: Cache pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: dn-bot-pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'dn_plugins.lock') }}
+          restore-keys: |
+            dn-bot-pub-${{ runner.os }}-
+
+      - name: Install latest DartNative SDK (dn)
+        env:
+          CACHE_HIT: ${{ steps.cache-dn-sdk.outputs.cache-hit }}
+          DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/zero/bin:$PATH"
+          if [ "$CACHE_HIT" = "true" ] && [ -x "$HOME/zero/bin/dn" ]; then
+            echo "Using up-to-date cached DartNative SDK."
+          else
+            curl -fsSL --retry 3 --retry-all-errors https://cdn.dartnative.com/install.sh | sh
+          fi
+          echo "$HOME/zero/bin" >> "$GITHUB_PATH"
+
+          if [ -n "${DN_LICENSE_KEY:-}" ]; then
+            dn config --license-key "$DN_LICENSE_KEY"
+          else
+            echo "::warning::DN_LICENSE_KEY is not set; running with the free demo token."
+          fi
+
+          dn --version
+          dn releases || true
+
+      - name: Check for new DartNative releases and plugin updates
+        id: check
+        env:
+          TARGET_DN_RELEASE: ${{ steps.cfg.outputs.target_dn_release }}
+          FORCE_RUN: ${{ steps.cfg.outputs.force_run }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [ -n "${TARGET_DN_RELEASE:-}" ]; then
+            extra_args+=(--target-dn-release "$TARGET_DN_RELEASE")
+          fi
+
+          python3 .github/scripts/check_dn_updates.py \
+            --markdown-out update_report.md \
+            --json-out update_report.json \
+            --github-output "$GITHUB_OUTPUT" \
+            "${extra_args[@]}"
+
+          {
+            cat update_report.md
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          has_updates="$(grep '^has_updates=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          if [ "$has_updates" = "true" ] || [ "$FORCE_RUN" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "No new DartNative release, pin drift, or plugin updates detected. Skipping OpenCode run."
+          fi
+
+      - name: Create update branch
+        id: branch
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          BRANCH_SUFFIX: ${{ steps.check.outputs.branch_suffix }}
+        run: |
+          set -euo pipefail
+          safe_suffix="$(echo "$BRANCH_SUFFIX" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+          if [ -z "$safe_suffix" ]; then
+            safe_suffix="$(date -u +%Y%m%d)"
+          fi
+          branch_name="bot/dn-update-${safe_suffix}"
+          git checkout -B "$branch_name"
+          echo "name=$branch_name" >> "$GITHUB_OUTPUT"
+          echo "Working on branch: $branch_name"
+
+      - name: Install OpenCode CLI
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
+            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
+            npm install --global @opencode/cli
+          fi
+          if [ -d "$HOME/.opencode/bin" ]; then
+            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.opencode/bin:$PATH"
+          fi
+          which opencode
+          opencode --version
+
+      - name: Configure OpenCode for CI
+        id: opencode-cfg
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          INPUT_MODEL: ${{ inputs.model }}
+          VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          # Choose model: explicit input -> repo variable -> infer from available API key.
+          model="${INPUT_MODEL:-${VAR_MODEL:-}}"
+          if [ -z "$model" ]; then
+            if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+              model="anthropic/claude-sonnet-4-5"
+            elif [ -n "${OPENAI_API_KEY:-}" ]; then
+              model="openai/gpt-5"
+            elif [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_GENERATIVE_AI_API_KEY:-}" ]; then
+              model="google/gemini-2.5-pro"
+            elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+              model="openrouter/anthropic/claude-sonnet-4-5"
+            elif [ -n "${OPENCODE_API_KEY:-}" ]; then
+              model="opencode/claude-sonnet-4-5"
+            else
+              echo "::error::No LLM API key secret configured. Set one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OPENCODE_API_KEY (and optionally vars.OPENCODE_MODEL)."
+              exit 1
+            fi
+          fi
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "Using OpenCode model: $model"
+
+          # Create ephemeral CI override under .opencode/opencode.json (higher
+          # precedence than root opencode.json):
+          # - disables the macOS local dartnative MCP path from root opencode.json
+          # - auto-allows skills
+          # - denies `git push` and `gh pr` so the workflow deterministically
+          #   owns pushing to the fork and creating fork-only PRs.
+          mkdir -p .opencode
+          cat > .opencode/opencode.json <<'EOF'
+          {
+            "$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "dartnative": {
+                "enabled": false
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+
+      - name: Run OpenCode AI bot to update SDK, plugins, bridges, and post-fixes
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          DN_CURRENT: ${{ steps.check.outputs.dn_current }}
+          DN_LATEST: ${{ steps.check.outputs.dn_latest }}
+          TARGET_DN_RELEASE: ${{ steps.cfg.outputs.target_dn_release }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          prompt="$(cat <<EOF
+          Load and follow the @dn-release-bridge-updater skill (including references/post_fix_patterns.md) completely.
+
+          Context from automated discovery (also saved in update_report.md and update_report.json):
+          - Current DartNative SDK in dn_plugins.lock: ${DN_CURRENT}
+          - Target / Latest DartNative SDK: ${TARGET_DN_RELEASE:-${DN_LATEST}}
+
+          Required tasks:
+          1. Read update_report.md thoroughly.
+          2. If a newer DartNative SDK release is available (or pins drifted), switch to it with \`dn use <version>\`, verify with \`dn releases\`, and run \`dn precache --linux\`.
+          3. Upgrade existing plugins (\`dn pub upgrade\` / \`dn pub get\`), bump pubspec.yaml constraints when safe (keep vendored third_party/riverpod and third_party/tom_d4rt* dependency_overrides intact), and evaluate any newly discovered first-party plugins per the skill's onboarding policy.
+          4. Sync version metadata: run \`dart run tool/sync_versions.dart\`, update \`version.json\`, update \`DN_RELEASE\` in \`.github/workflows/*.yml\` (test.yml, android.yml, ios.yml, ios-unsigned.yml, code-push.yml, cli-publish.yml), and update \`SUPPORTED_PLUGINS.md\` so \`dn test test/unit/supported_plugins_doc_test.dart\` passes.
+          5. Regenerate AST bridges via \`dart run tool/d4rtgen_ast.dart\` (full run if dartnative core changed or a module was added; \`--changed\` only if solely existing plugins updated).
+          6. Run \`dn analyze\` (must have ZERO \`error •\` lines) and \`dn test test/\`. Fix every compilation or test failure. Every workaround in \`lib/src/interpreter/ast/*.b.dart\` MUST be encoded as an alias-agnostic, idempotent \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, then re-run \`dart run tool/d4rtgen_ast.dart\` to verify reproducibility and idempotency.
+          7. Write a concise Markdown PR summary to \`.dn_bot_pr_summary.md\` covering SDK changes, plugin updates, newly discovered plugins, regenerated bridges, every DN-PATCH / code fix added, and verification results.
+          8. Do NOT edit \`opencode.json\`, do NOT commit, do NOT push, and do NOT open a PR — the workflow handles git commit, fork push, and fork-only PR creation after independent verification.
+          EOF
+          )"
+
+          opencode run \
+            --standalone \
+            --auto \
+            --archived \
+            --model "$OPENCODE_MODEL" \
+            "$prompt" 2>&1 | tee opencode.log
+
+      - name: Verify analyzer and host test suite (pass 1)
+        id: verify1
+        if: steps.check.outputs.should_run == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          dn precache --linux
+
+          status=0
+          dn analyze > analyze.log 2>&1 || status=$?
+          if grep -q "error •" analyze.log; then
+            echo "::error::dn analyze reported errors (pass 1)."
+            grep -n "error •" analyze.log | head -n 80
+            exit 1
+          fi
+          if [ "$status" -ne 0 ] && ! grep -q "issues found" analyze.log; then
+            echo "::error::dn analyze failed abnormally (exit $status)."
+            tail -n 60 analyze.log
+            exit 1
+          fi
+
+          python3 .github/scripts/run_dn_host_tests.py test/
+
+      - name: Run OpenCode repair pass if verification failed
+        if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          repair_prompt="$(cat <<'EOF'
+          Independent CI verification failed after your first pass.
+          Load @dn-release-bridge-updater (and references/post_fix_patterns.md), inspect analyze.log and test.log in the workspace root, and fix every remaining analyzer error or test failure.
+
+          Remember:
+          - Any fix to generated `lib/src/interpreter/ast/*.b.dart` files MUST be added as an alias-agnostic, idempotent DN-PATCH in `tool/d4rtgen_ast.dart` and verified by re-running `dart run tool/d4rtgen_ast.dart`.
+          - Re-run `dn analyze` (0 `error •` lines) and `python3 .github/scripts/run_dn_host_tests.py test/` until green.
+          - Update `.dn_bot_pr_summary.md` with the additional fixes applied.
+          - Do NOT touch `opencode.json`, do NOT commit, push, or create a PR.
+          EOF
+          )"
+
+          opencode run \
+            --standalone \
+            --auto \
+            --archived \
+            --model "$OPENCODE_MODEL" \
+            "$repair_prompt" 2>&1 | tee opencode-repair.log
+
+      - name: Final verification gate (pass 2)
+        if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          status=0
+          dn analyze > analyze.log 2>&1 || status=$?
+          if grep -q "error •" analyze.log; then
+            echo "::error::dn analyze still reports errors after repair pass."
+            grep -n "error •" analyze.log | head -n 80
+            exit 1
+          fi
+          if [ "$status" -ne 0 ] && ! grep -q "issues found" analyze.log; then
+            echo "::error::dn analyze failed abnormally (exit $status)."
+            tail -n 60 analyze.log
+            exit 1
+          fi
+
+          python3 .github/scripts/run_dn_host_tests.py test/
+
+      - name: Clean up ephemeral CI files
+        if: always() && steps.check.outputs.should_run == 'true'
+        run: |
+          set -euo pipefail
+          # Preserve reports/logs in /tmp for PR body & artifact upload, keep tree clean.
+          mkdir -p /tmp/dn-bot-artifacts
+          for f in update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md; do
+            if [ -f "$f" ]; then
+              cp "$f" "/tmp/dn-bot-artifacts/$f"
+            fi
+          done
+
+          rm -f .opencode/opencode.json
+          rmdir .opencode 2>/dev/null || true
+          rm -f update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md
+          git checkout -- opencode.json 2>/dev/null || true
+
+      - name: Commit, push to fork, and open fork-only Pull Request
+        if: steps.check.outputs.should_run == 'true' && steps.cfg.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FORK_BASE_BRANCH: ${{ steps.cfg.outputs.fork_base_branch }}
+          UPSTREAM_REPO: ${{ steps.cfg.outputs.upstream_repo }}
+          UPSTREAM_BRANCH: ${{ steps.cfg.outputs.upstream_branch }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name }}
+          SUMMARY_LINE: ${{ steps.check.outputs.summary_line }}
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Working tree has no changes to commit; skipping branch push and PR."
+            echo "No repository changes were produced by the bot run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git add -A
+          # Double-check no scratch files accidentally got staged.
+          git reset -- .opencode update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md 2>/dev/null || true
+
+          if git diff --cached --quiet; then
+            echo "Nothing staged after cleanup; skipping commit and PR."
+            exit 0
+          fi
+
+          pr_title="chore(deps): ${SUMMARY_LINE}"
+          if [ "$SUMMARY_LINE" = "No updates found" ]; then
+            pr_title="chore(deps): DartNative & plugin bridge refresh"
+          fi
+
+          git commit -m "$pr_title"
+          # Fetch existing remote bot branch (if any) so --force-with-lease has
+          # current lease state. Push strictly to origin (this fork) — never upstream.
+          git fetch origin "refs/heads/${BOT_BRANCH}:refs/remotes/origin/${BOT_BRANCH}" 2>/dev/null || true
+          git push --force-with-lease origin "HEAD:${BOT_BRANCH}"
+
+          {
+            echo "> **Fork-only automated PR** — Targets \`${GITHUB_REPOSITORY}\` (\`${FORK_BASE_BRANCH}\`) only. Merging back to upstream (\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`) is manual."
+            echo ""
+            if [ -s /tmp/dn-bot-artifacts/.dn_bot_pr_summary.md ]; then
+              cat /tmp/dn-bot-artifacts/.dn_bot_pr_summary.md
+              echo ""
+              echo "---"
+              echo ""
+            fi
+            echo "<details>"
+            echo "<summary>Pre-check discovery report</summary>"
+            echo ""
+            if [ -s /tmp/dn-bot-artifacts/update_report.md ]; then
+              cat /tmp/dn-bot-artifacts/update_report.md
+            fi
+            echo ""
+            echo "</details>"
+          } > /tmp/dn-bot-artifacts/pr_body.md
+
+          existing_pr="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --base "$FORK_BASE_BRANCH" \
+            --head "$BOT_BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // ""')"
+
+          if [ -n "$existing_pr" ]; then
+            echo "Updating existing fork PR #${existing_pr} in ${GITHUB_REPOSITORY}..."
+            gh pr edit "$existing_pr" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$pr_title" \
+              --body-file /tmp/dn-bot-artifacts/pr_body.md
+            pr_url="$(gh pr view "$existing_pr" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          else
+            echo "Creating new fork PR in ${GITHUB_REPOSITORY} (${BOT_BRANCH} -> ${FORK_BASE_BRANCH})..."
+            pr_url="$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base "$FORK_BASE_BRANCH" \
+              --head "$BOT_BRANCH" \
+              --title "$pr_title" \
+              --body-file /tmp/dn-bot-artifacts/pr_body.md)"
+          fi
+
+          echo "Fork PR ready: $pr_url"
+          {
+            echo "### Fork Pull Request"
+            echo ""
+            echo "- ${pr_url}"
+            echo "- Target: \`${GITHUB_REPOSITORY}@${FORK_BASE_BRANCH}\` (upstream merge to \`${UPSTREAM_REPO}\` is manual)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bot logs and reports
+        if: always() && steps.check.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dn-release-bot-logs-${{ github.run_id }}
+          path: /tmp/dn-bot-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

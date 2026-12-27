@@ -1,0 +1,88 @@
+# Automated DartNative Release & Plugin Bot (Fork Setup)
+
+[`.github/workflows/dn-release-bot.yml`](../.github/workflows/dn-release-bot.yml) runs every **3 days** (`0 6 */3 * *` UTC) — or on manual `workflow_dispatch` — in a **forked repository** to keep `dartnative_go` up to date with new DartNative (`dn`) SDK releases, plugin updates, newly published plugins, and regenerated AST bridges.
+
+It uses **OpenCode CLI** guided by the [`dn-release-bridge-updater`](../.agents/skills/dn-release-bridge-updater/SKILL.md) skill and opens pull requests **strictly against the fork's own base branch** — never against upstream (`crazidev/dartnative_go`). Merging tested PRs back into upstream is always manual.
+
+---
+
+## How It Works
+
+1. **Pull from upstream `main`**: Adds `upstream` (`crazidev/dartnative_go`, push URL locked to `no_push`), fetches `upstream/main`, merges into the fork's base branch, and pushes the synced base branch to the fork (`origin`).
+2. **Pre-check (`check_dn_updates.py`)**: Installs the latest `dn` CLI and runs [`.github/scripts/check_dn_updates.py`](../.github/scripts/check_dn_updates.py) to check:
+   - New stable `dn` SDK releases (`dn releases`)
+   - Pin drift across `dn_plugins.lock`, `version.json`, `pkgs/dngo_api/lib/version.dart`, and `.github/workflows/*.yml`
+   - Outdated tracked plugins (`dn pub outdated --json`, `dartpub.dev`, `pub.dev`)
+   - Newly published first-party `dartnative_*` plugins on `dartpub.dev`
+   - If nothing changed (and `force_run` is `false`), exits cleanly without invoking OpenCode.
+3. **OpenCode AI update**: Installs OpenCode CLI v2 and runs `opencode run --standalone --auto --archived` with the `@dn-release-bridge-updater` skill to:
+   - Switch `dn` release (`dn use <ver>`), upgrade plugins (`dn pub upgrade` / `dn pub get`), and evaluate newly discovered plugins
+   - Sync `pkgs/dngo_api/lib/version.dart`, `version.json`, workflow `DN_RELEASE` pins, and `SUPPORTED_PLUGINS.md`
+   - Regenerate AST bridges via `dart run tool/d4rtgen_ast.dart`
+   - Fix any compilation or test issues and encode every generated-bridge fix as a durable, alias-agnostic `DN-PATCH` in `tool/d4rtgen_ast.dart`
+4. **Independent verification (+ 1 auto-repair pass)**: Runs `dn analyze` (zero `error •` lines) and `dn test test/`. If verification fails, OpenCode gets one repair pass with the exact `analyze.log` / `test.log` output before a final verification gate.
+5. **Fork-only PR**: Commits to a new branch (`bot/dn-update-<suffix>`), pushes strictly to `origin` (the fork), and creates or updates a PR targeting `${{ github.repository }}` (`--repo "$GITHUB_REPOSITORY"`).
+
+---
+
+## One-Time Setup on the Forked Repository
+
+### 1. Enable GitHub Actions PR creation permissions
+
+In your forked repo:
+**Settings → Actions → General → Workflow permissions**:
+- Select **Read and write permissions**
+- Check **Allow GitHub Actions to create and approve pull requests**
+
+### 2. Configure Secrets
+
+Under **Settings → Secrets and variables → Actions → Secrets**, add **at least one** LLM provider API key for OpenCode:
+
+| Secret | Required | Purpose |
+| :--- | :--- | :--- |
+| `ANTHROPIC_API_KEY` | One of the LLM keys | Anthropic Claude models (`anthropic/...`) |
+| `OPENAI_API_KEY` | One of the LLM keys | OpenAI models (`openai/...`) |
+| `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`) | One of the LLM keys | Google Gemini models (`google/...`) |
+| `OPENROUTER_API_KEY` | One of the LLM keys | OpenRouter models (`openrouter/...`) |
+| `OPENCODE_API_KEY` | One of the LLM keys | OpenCode hosted models (`opencode/...`) |
+| `DN_LICENSE_KEY` | Recommended | DartNative `dnk_…` license key (falls back to free demo token if omitted) |
+| `BOT_GITHUB_TOKEN` | Optional | Fine-grained PAT with `contents: write` + `pull_requests: write` on the **fork only**. Needed only if you want bot PRs to automatically trigger other workflows (e.g. `test.yml`, `android.yml`) on the fork, since GitHub does not trigger PR workflows from the default `GITHUB_TOKEN`. |
+
+### 3. Configure Variables (Optional)
+
+Under **Settings → Secrets and variables → Actions → Variables**:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `OPENCODE_MODEL` | Auto-selected from configured API key | Exact OpenCode model ID in `provider/model` format (e.g. `anthropic/claude-sonnet-4-5`, `openai/gpt-5`, `google/gemini-2.5-pro`) |
+| `UPSTREAM_REPO` | `crazidev/dartnative_go` | Upstream repository to sync `main` from |
+| `UPSTREAM_BRANCH` | `main` | Upstream branch to sync from |
+| `FORK_BASE_BRANCH` | Fork's default branch (`main`) | Target base branch for bot PRs inside the fork |
+
+---
+
+## Manual Run & Testing
+
+Trigger a dry run (updates, regenerates, and runs tests without pushing or opening a PR):
+
+```sh
+gh workflow run dn-release-bot.yml \
+  --repo <fork-owner>/<fork-repo> \
+  -f dry_run=true \
+  -f force_run=true
+```
+
+Target a specific DartNative SDK release:
+
+```sh
+gh workflow run dn-release-bot.yml \
+  --repo <fork-owner>/<fork-repo> \
+  -f target_dn_release=1.17.0
+```
+
+---
+
+## Merging Back to Upstream (Manual)
+
+1. Review the bot's PR on your fork (`<fork-owner>/<fork-repo>`), verify the `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, and merge it into the fork's `main`.
+2. When ready to contribute the tested changes upstream to `crazidev/dartnative_go`, open a PR manually from `<fork-owner>/<fork-repo>:main` (or the tested branch) to `crazidev/dartnative_go:main`.
