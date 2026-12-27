@@ -20,7 +20,37 @@ For concrete `DN-PATCH` recipes and failure diagnostics, read `references/post_f
 3. **Never break the vendored `riverpod` override.**
    `pubspec.yaml` intentionally overrides `riverpod` to `path: third_party/riverpod` (a local patch of 3.3.2 replacing `package:test` with `test_api`), and `tom_d4rt*` to `path: third_party/tom_d4rt*`. Do not remove those `dependency_overrides`.
 4. **Leave `opencode.json` untouched.**
-   Do not modify or commit changes to `opencode.json` or temporary log/report artifacts (`*.log`, `.dn_bot_*`, `update_report.*`).
+   Do not modify or commit changes to `opencode.json` or temporary log/report artifacts (`*.log`, `*.jsonl`, `.dn_bot_*`, `update_report.*`).
+
+---
+
+## Live Progress Reporting Protocol (Required in Automated Runs)
+
+Whenever you start, advance, or finish a phase — and **immediately BEFORE** running any long command (`dn precache`, `dn pub upgrade`, `dart run tool/d4rtgen_ast.dart`, `dn analyze`, `dn test`) — print a single-line status marker in plain text using this exact format:
+
+```text
+[DN_BOT] STEP=<step_id> STATUS=<started|progress|done|failed> PCT=<0-100> MSG=<concise one-line description>
+```
+
+Use these exact `step_id` values and progress ranges:
+
+| `step_id` | `PCT` | When to emit |
+| :--- | :--- | :--- |
+| `upgrade_sdk` | `25–35` | Switching `dn use <ver>`, verifying `dn releases`, running `dn precache --linux` |
+| `upgrade_plugins` | `35–45` | Running `dn pub upgrade` / `dn pub get` in root & `playground/` |
+| `sync_metadata` | `45–52` | Running `tool/sync_versions.dart`, updating `version.json`, workflow `DN_RELEASE` pins, and `SUPPORTED_PLUGINS.md` |
+| `regen_bridges` | `52–68` | Running `dart run tool/d4rtgen_ast.dart` |
+| `fix_and_postfix` | `68–80` | Diagnosing errors, adding durable `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, re-running generator & tests |
+| `verify_suite` | `80–90` | Running final `dn analyze`, `dn test`, idempotency check, and writing `.dn_bot_pr_summary.md` |
+
+Example:
+```text
+[DN_BOT] STEP=regen_bridges STATUS=started PCT=54 MSG=Running full AST bridge regeneration via tool/d4rtgen_ast.dart
+[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=72 MSG=Adding DN-PATCH for riverpod AsyncData in tool/d4rtgen_ast.dart
+[DN_BOT] STEP=verify_suite STATUS=done PCT=90 MSG=dn analyze (0 errors) and host tests passed; PR summary written
+```
+
+Keep each `MSG` under 120 characters on a single line. The CI runner parses these markers alongside your tool calls to stream real-time progress to external listeners.
 
 ---
 
@@ -121,18 +151,16 @@ Also refresh `playground/` (it has its own `pubspec.yaml` and `dn_plugins.lock` 
 
 ### 2.4 Policy for newly discovered first-party plugins
 
-If `dartpub.dev` lists a brand-new published first-party `dartnative_*` plugin not yet in `pubspec.yaml`:
+`check_dn_updates.py` already queries `dartpub.dev/api/plugins` and lists every untracked first-party `dartnative_*` plugin with its latest version and description in `update_report.md`.
 
-- **Check** whether it has a clean Dart barrel, supports Android/iOS without broken native setup, and resolves cleanly under `dn pub get`.
-- **If safe to onboard automatically**:
+- **During an automated SDK or existing-plugin upgrade run**: Do **NOT** waste turns querying or onboarding all untracked plugins (many are codegen tools like `dartnative_hive_generator`/`dartnative_intl` or require native API keys/entitlements like `dartnative_google_maps`/`dartnative_revenuecat`). Simply include the table of newly discovered plugins under a **"Newly Discovered Plugins (Manual Review Recommended)"** section in `.dn_bot_pr_summary.md`.
+- **Only when explicitly asked to onboard a specific new plugin**:
   1. Add it to `pubspec.yaml` under `# == Supported plugins starts ===`.
   2. Run `dn pub get` (verifying `dn_plugins.lock` and `lib/dartnative_plugin_registrant.dart` update cleanly).
   3. Add its module entry to `buildkit.yaml`.
   4. Add its barrel URI(s) to `kAstBridgedLibraries` in `lib/src/cli/packaging/ast_builder.dart`.
   5. Add a row to `SUPPORTED_PLUGINS.md` (alphabetical order in `## DartNative`).
   6. Run a **full** bridge regeneration (`dart run tool/d4rtgen_ast.dart`) so `dartscript.b.dart` and `relaxers.b.dart` register the new module.
-- **If it fails resolution, requires manual Xcode/Gradle/entitlement wiring, or is experimental/archived**:
-  - Do NOT force-add it. Revert any tentative addition and list it under a **"Newly Discovered Plugins (Manual Review Recommended)"** section in the PR summary with its version and reason.
 
 ---
 

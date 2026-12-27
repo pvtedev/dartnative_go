@@ -84,6 +84,21 @@ gh workflow run dn-release-bot.yml \
 
 ---
 
+## Live Progress Streaming
+
+While the bot is running, [`.github/scripts/bot_progress.py`](../.github/scripts/bot_progress.py):
+- Parses OpenCode's `--format json` NDJSON stream (`tool_use`, `text`, `step_finish`, `error`) and explicit `[DN_BOT] STEP=... STATUS=... PCT=... MSG=...` markers emitted by the `@dn-release-bridge-updater` skill.
+- Emits structured `[DN_BOT_EVENT] {...}` lines to stdout.
+- Publishes live snapshots (`status.json` + human-readable `status.md`) to a single-commit orphan branch **`bot/dn-status`** on the fork (never touching `main` or PR branches).
+
+Stream every step, percentage, and OpenCode tool action live from your terminal:
+
+```sh
+python3 .github/scripts/watch_bot_run.py --repo <fork-owner>/<fork-repo>
+```
+
+---
+
 ## Merging Back to Upstream (Manual)
 
 1. Review the bot's PR on your fork (`<fork-owner>/<fork-repo>`), verify the `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, and merge it into the fork's `main`.

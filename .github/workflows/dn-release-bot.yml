@@ -3,12 +3,14 @@ name: DartNative Release & Plugin Bot
 # Runs every 3 days (or on manual dispatch) in a forked repository to:
 #   1. Pull the latest upstream `main` from `crazidev/dartnative_go`
 #   2. Check for new DartNative (`dn`) SDK releases and plugin updates/discoveries
-#   3. Run OpenCode CLI (`@dn-release-bridge-updater`) to update dependencies,
-#      sync version pins & SUPPORTED_PLUGINS.md, regenerate AST bridges, fix any
-#      issues, and add durable DN-PATCH post-fixes in tool/d4rtgen_ast.dart
-#   4. Verify `dn analyze` (0 errors) and `dn test test/`
+#   3. Run OpenCode CLI (`@dn-release-bridge-updater`) with JSON-stream live
+#      progress reporting to `bot/dn-status` (`status.json` + `status.md`)
+#   4. Verify `dn analyze` (0 errors) and `run_dn_host_tests.py` (+ 1 repair pass)
 #   5. Commit to a new branch and open a Pull Request STRICTLY against THIS
 #      fork's base branch (never upstream — merging to origin/upstream is manual).
+#
+# Live progress listener:
+#   python3 .github/scripts/watch_bot_run.py --repo <fork-owner>/<fork-repo>
 #
 # See docs/dn_release_bot.md for fork secrets, variables, and permissions setup.
 
@@ -34,7 +36,7 @@ on:
         default: ""
         type: string
       model:
-        description: "Optional OpenCode model override in provider/model format (default: vars.OPENCODE_MODEL)"
+        description: "Optional OpenCode model override in provider/model format (default: free DeepSeek or vars.OPENCODE_MODEL)"
         required: false
         default: ""
         type: string
@@ -44,7 +46,7 @@ on:
         default: false
         type: boolean
       dry_run:
-        description: "Run updates and verification without pushing a branch or creating a PR"
+        description: "Run updates and verification without pushing a PR branch or creating a PR"
         required: false
         default: false
         type: boolean
@@ -61,6 +63,9 @@ env:
   DN_SDK_URL: https://cdn.dartnative.com/dn_infra/sdk/latest/dn-sdk.tar.gz
   # Lock `gh` to the current (fork) repository so PRs can NEVER target upstream.
   GH_REPO: ${{ github.repository }}
+  # Token used by bot_progress.py to publish live status to orphan branch `bot/dn-status`.
+  DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+  DN_BOT_STATUS_BRANCH: bot/dn-status
 
 jobs:
   update:
@@ -121,6 +126,13 @@ jobs:
           DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --reset \
+            --step sync_upstream \
+            --status started \
+            --pct 2 \
+            --msg "Syncing ${FORK_BASE_BRANCH} from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
+
           git config user.name "dn-release-bot[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -152,6 +164,12 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           echo "Base HEAD after sync: $base_sha"
 
+          python3 .github/scripts/bot_progress.py emit \
+            --step sync_upstream \
+            --status done \
+            --pct 5 \
+            --msg "Synced base at ${base_sha:0:7} from ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
+
       - name: Resolve DartNative SDK cache key
         id: cache-inputs
         run: |
@@ -182,6 +200,12 @@ jobs:
           DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step setup_sdk \
+            --status started \
+            --pct 8 \
+            --msg "Installing latest DartNative SDK (dn)"
+
           export PATH="$HOME/zero/bin:$PATH"
           if [ "$CACHE_HIT" = "true" ] && [ -x "$HOME/zero/bin/dn" ]; then
             echo "Using up-to-date cached DartNative SDK."
@@ -196,8 +220,15 @@ jobs:
             echo "::warning::DN_LICENSE_KEY is not set; running with the free demo token."
           fi
 
-          dn --version
+          dn_ver="$(dn --version 2>&1 | head -n1 || true)"
+          echo "$dn_ver"
           dn releases || true
+
+          python3 .github/scripts/bot_progress.py emit \
+            --step setup_sdk \
+            --status done \
+            --pct 15 \
+            --msg "Ready: ${dn_ver}"
 
       - name: Check for new DartNative releases and plugin updates
         id: check
@@ -206,6 +237,12 @@ jobs:
           FORCE_RUN: ${{ steps.cfg.outputs.force_run }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step discover_updates \
+            --status started \
+            --pct 16 \
+            --msg "Checking DartNative releases, pin drift, and plugin updates"
+
           extra_args=()
           if [ -n "${TARGET_DN_RELEASE:-}" ]; then
             extra_args+=(--target-dn-release "$TARGET_DN_RELEASE")
@@ -223,11 +260,24 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           has_updates="$(grep '^has_updates=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          summary_line="$(grep '^summary_line=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
+
           if [ "$has_updates" = "true" ] || [ "$FORCE_RUN" = "true" ]; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
+            python3 .github/scripts/bot_progress.py emit \
+              --step discover_updates \
+              --status done \
+              --pct 20 \
+              --msg "Updates found: ${summary_line}"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
             echo "No new DartNative release, pin drift, or plugin updates detected. Skipping OpenCode run."
+            python3 .github/scripts/bot_progress.py emit \
+              --step discover_updates \
+              --status done \
+              --pct 100 \
+              --run-status skipped \
+              --msg "Up to date: ${summary_line}"
           fi
 
       - name: Create update branch
@@ -245,6 +295,13 @@ jobs:
           git checkout -B "$branch_name"
           echo "name=$branch_name" >> "$GITHUB_OUTPUT"
           echo "Working on branch: $branch_name"
+
+          python3 .github/scripts/bot_progress.py emit \
+            --step setup_opencode \
+            --status started \
+            --pct 22 \
+            --branch "$branch_name" \
+            --msg "Created branch ${branch_name}; installing OpenCode CLI"
 
       - name: Install OpenCode CLI
         if: steps.check.outputs.should_run == 'true'
@@ -344,6 +401,14 @@ jobs:
           }
           EOF
 
+          oc_ver="$(opencode --version 2>&1 | head -n1 || true)"
+          python3 .github/scripts/bot_progress.py emit \
+            --step setup_opencode \
+            --status done \
+            --pct 25 \
+            --model "$model" \
+            --msg "${oc_ver} ready with model ${model}"
+
       - name: Run OpenCode AI bot to update SDK, plugins, bridges, and post-fixes
         if: steps.check.outputs.should_run == 'true'
         env:
@@ -360,56 +425,37 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          prompt="$(cat <<EOF
+          cat > .dn_bot_prompt.txt <<EOF
           Load and follow the @dn-release-bridge-updater skill (including references/post_fix_patterns.md) completely.
 
           Context from automated discovery (also saved in update_report.md and update_report.json):
           - Current DartNative SDK in dn_plugins.lock: ${DN_CURRENT}
           - Target / Latest DartNative SDK: ${TARGET_DN_RELEASE:-${DN_LATEST}}
 
+          CRITICAL — Live progress reporting:
+          Emit a single-line plain-text marker BEFORE starting each phase/long command and AFTER completing each phase:
+            [DN_BOT] STEP=<step_id> STATUS=<started|progress|done|failed> PCT=<0-100> MSG=<concise description>
+          Step IDs in order: upgrade_sdk (25-35), upgrade_plugins (35-45), sync_metadata (45-52), regen_bridges (52-68), fix_and_postfix (68-80), verify_suite (80-90).
+
           Required tasks:
           1. Read update_report.md thoroughly.
-          2. If a newer DartNative SDK release is available (or pins drifted), switch to it with \`dn use <version>\`, verify with \`dn releases\`, and run \`dn precache --linux\`.
-          3. Upgrade existing plugins (\`dn pub upgrade\` / \`dn pub get\`), bump pubspec.yaml constraints when safe (keep vendored third_party/riverpod and third_party/tom_d4rt* dependency_overrides intact), and evaluate any newly discovered first-party plugins per the skill's onboarding policy.
-          4. Sync version metadata: run \`dart run tool/sync_versions.dart\`, update \`version.json\`, update \`DN_RELEASE\` in \`.github/workflows/*.yml\` (test.yml, android.yml, ios.yml, ios-unsigned.yml, code-push.yml, cli-publish.yml), and update \`SUPPORTED_PLUGINS.md\` so \`dn test test/unit/supported_plugins_doc_test.dart\` passes.
-          5. Regenerate AST bridges via \`dart run tool/d4rtgen_ast.dart\` (full run if dartnative core changed or a module was added; \`--changed\` only if solely existing plugins updated).
-          6. Run \`dn analyze\` (must have ZERO \`error •\` lines) and \`dn test test/\`. Fix every compilation or test failure. Every workaround in \`lib/src/interpreter/ast/*.b.dart\` MUST be encoded as an alias-agnostic, idempotent \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, then re-run \`dart run tool/d4rtgen_ast.dart\` to verify reproducibility and idempotency.
-          7. Write a concise Markdown PR summary to \`.dn_bot_pr_summary.md\` covering SDK changes, plugin updates, newly discovered plugins, regenerated bridges, every DN-PATCH / code fix added, and verification results.
+          2. [upgrade_sdk] If a newer DartNative SDK release is available (or pins drifted), switch to it with \`dn use <version>\`, verify with \`dn releases\`, and run \`dn precache --linux\`.
+          3. [upgrade_plugins] Upgrade existing plugins (\`dn pub upgrade\` / \`dn pub get\` in root and \`playground/\`), keeping vendored third_party/riverpod and third_party/tom_d4rt* dependency_overrides intact. Do NOT waste turns trying to onboard untracked plugins from update_report.md — just list them in the PR summary for human review.
+          4. [sync_metadata] Run \`dart run tool/sync_versions.dart\`, update \`version.json\`, update \`DN_RELEASE\` in \`.github/workflows/*.yml\` (test.yml, android.yml, ios.yml, ios-unsigned.yml, code-push.yml, cli-publish.yml), and update \`SUPPORTED_PLUGINS.md\` so \`dn test test/unit/supported_plugins_doc_test.dart\` passes.
+          5. [regen_bridges] Regenerate AST bridges via \`dart run tool/d4rtgen_ast.dart\` (full run if dartnative core changed; \`--changed\` only if solely existing plugins updated).
+          6. [fix_and_postfix] Run \`dn analyze\` (must have ZERO \`error •\` lines) and \`python3 .github/scripts/run_dn_host_tests.py test/\`. Fix every compilation or test failure. Every workaround in \`lib/src/interpreter/ast/*.b.dart\` MUST be encoded as an alias-agnostic, idempotent \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, then re-run \`dart run tool/d4rtgen_ast.dart\` to prove reproducibility and idempotency.
+          7. [verify_suite] Write a concise Markdown PR summary to \`.dn_bot_pr_summary.md\` covering SDK changes, plugin updates, newly discovered plugins (for manual review), regenerated bridges, every DN-PATCH / code fix added, and verification results.
           8. Do NOT edit \`opencode.json\`, do NOT commit, do NOT push, and do NOT open a PR — the workflow handles git commit, fork push, and fork-only PR creation after independent verification.
           EOF
-          )"
 
-          run_with_fallback() {
-            local log_file="$1"
-            local body="$2"
-            local candidates=("$OPENCODE_MODEL")
-            if [ -n "${OPENCODE_FALLBACKS:-}" ]; then
-              IFS=',' read -r -a extra <<< "$OPENCODE_FALLBACKS"
-              candidates+=("${extra[@]}")
-            fi
-            local rc=1
-            for m in "${candidates[@]}"; do
-              [ -n "$m" ] || continue
-              echo "=== Running OpenCode with model: $m ===" | tee -a "$log_file"
-              set +e
-              opencode run \
-                --standalone \
-                --auto \
-                --archived \
-                --model "$m" \
-                "$body" 2>&1 | tee -a "$log_file"
-              rc=${PIPESTATUS[0]}
-              set -e
-              if [ "$rc" -eq 0 ]; then
-                return 0
-              fi
-              echo "::warning::OpenCode failed with model $m (exit $rc); trying next fallback if available."
-            done
-            return "$rc"
-          }
-
-          : > opencode.log
-          run_with_fallback opencode.log "$prompt"
+          python3 .github/scripts/bot_progress.py run-opencode \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_prompt.txt \
+            --log opencode.log \
+            --events-log opencode.events.jsonl \
+            --idle-timeout 900 \
+            --publish-interval 10
 
       - name: Verify analyzer and host test suite (pass 1)
         id: verify1
@@ -417,6 +463,12 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step verify_suite \
+            --status started \
+            --pct 82 \
+            --msg "Running independent dn analyze and Linux host test suite (pass 1)"
+
           dn precache --linux
 
           status=0
@@ -424,6 +476,11 @@ jobs:
           if grep -q "error •" analyze.log; then
             echo "::error::dn analyze reported errors (pass 1)."
             grep -n "error •" analyze.log | head -n 80
+            python3 .github/scripts/bot_progress.py emit \
+              --step verify_suite \
+              --status progress \
+              --pct 84 \
+              --msg "Pass 1 dn analyze found errors; triggering OpenCode repair pass"
             exit 1
           fi
           if [ "$status" -ne 0 ] && ! grep -q "issues found" analyze.log; then
@@ -432,7 +489,26 @@ jobs:
             exit 1
           fi
 
-          python3 .github/scripts/run_dn_host_tests.py test/
+          python3 .github/scripts/bot_progress.py emit \
+            --step verify_suite \
+            --status progress \
+            --pct 86 \
+            --msg "dn analyze clean (0 errors); running full host test suite"
+
+          if ! python3 .github/scripts/run_dn_host_tests.py test/; then
+            python3 .github/scripts/bot_progress.py emit \
+              --step verify_suite \
+              --status progress \
+              --pct 86 \
+              --msg "Pass 1 host tests failed; triggering OpenCode repair pass"
+            exit 1
+          fi
+
+          python3 .github/scripts/bot_progress.py emit \
+            --step verify_suite \
+            --status done \
+            --pct 92 \
+            --msg "Independent dn analyze (0 errors) and host tests passed"
 
       - name: Run OpenCode repair pass if verification failed
         if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
@@ -447,9 +523,17 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          repair_prompt="$(cat <<'EOF'
+          python3 .github/scripts/bot_progress.py emit \
+            --step fix_and_postfix \
+            --status progress \
+            --pct 78 \
+            --msg "Starting OpenCode repair pass from analyze.log / test.log"
+
+          cat > .dn_bot_repair_prompt.txt <<'EOF'
           Independent CI verification failed after your first pass.
           Load @dn-release-bridge-updater (and references/post_fix_patterns.md), inspect analyze.log and test.log in the workspace root, and fix every remaining analyzer error or test failure.
+
+          Emit `[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=80 MSG=<short summary>` before each fix/re-run.
 
           Remember:
           - Any fix to generated `lib/src/interpreter/ast/*.b.dart` files MUST be added as an alias-agnostic, idempotent DN-PATCH in `tool/d4rtgen_ast.dart` and verified by re-running `dart run tool/d4rtgen_ast.dart`.
@@ -457,38 +541,26 @@ jobs:
           - Update `.dn_bot_pr_summary.md` with the additional fixes applied.
           - Do NOT touch `opencode.json`, do NOT commit, push, or create a PR.
           EOF
-          )"
 
-          candidates=("$OPENCODE_MODEL")
-          if [ -n "${OPENCODE_FALLBACKS:-}" ]; then
-            IFS=',' read -r -a extra <<< "$OPENCODE_FALLBACKS"
-            candidates+=("${extra[@]}")
-          fi
-          : > opencode-repair.log
-          rc=1
-          for m in "${candidates[@]}"; do
-            [ -n "$m" ] || continue
-            echo "=== Running OpenCode repair pass with model: $m ===" | tee -a opencode-repair.log
-            set +e
-            opencode run \
-              --standalone \
-              --auto \
-              --archived \
-              --model "$m" \
-              "$repair_prompt" 2>&1 | tee -a opencode-repair.log
-            rc=${PIPESTATUS[0]}
-            set -e
-            if [ "$rc" -eq 0 ]; then
-              break
-            fi
-            echo "::warning::OpenCode repair failed with model $m (exit $rc); trying next fallback if available."
-          done
-          exit "$rc"
+          python3 .github/scripts/bot_progress.py run-opencode \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_repair_prompt.txt \
+            --log opencode-repair.log \
+            --events-log opencode-repair.events.jsonl \
+            --idle-timeout 900 \
+            --publish-interval 10
 
       - name: Final verification gate (pass 2)
         if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step verify_suite \
+            --status started \
+            --pct 88 \
+            --msg "Running final dn analyze and host tests (pass 2)"
+
           status=0
           dn analyze > analyze.log 2>&1 || status=$?
           if grep -q "error •" analyze.log; then
@@ -504,21 +576,50 @@ jobs:
 
           python3 .github/scripts/run_dn_host_tests.py test/
 
+          python3 .github/scripts/bot_progress.py emit \
+            --step verify_suite \
+            --status done \
+            --pct 92 \
+            --msg "Final verification gate passed (0 analyzer errors, all host tests green)"
+
       - name: Clean up ephemeral CI files
         if: always() && steps.check.outputs.should_run == 'true'
         run: |
           set -euo pipefail
           # Preserve reports/logs in /tmp for PR body & artifact upload, keep tree clean.
           mkdir -p /tmp/dn-bot-artifacts
-          for f in update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md; do
+          for f in \
+            update_report.md \
+            update_report.json \
+            opencode.log \
+            opencode.events.jsonl \
+            opencode-repair.log \
+            opencode-repair.events.jsonl \
+            analyze.log \
+            test.log \
+            .dn_bot_pr_summary.md; do
             if [ -f "$f" ]; then
               cp "$f" "/tmp/dn-bot-artifacts/$f"
             fi
           done
+          if [ -f /tmp/dn-bot-progress.json ]; then
+            cp /tmp/dn-bot-progress.json /tmp/dn-bot-artifacts/dn-bot-progress.json
+          fi
 
           rm -f .opencode/opencode.json
           rmdir .opencode 2>/dev/null || true
-          rm -f update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md
+          rm -f \
+            update_report.md \
+            update_report.json \
+            opencode.log \
+            opencode.events.jsonl \
+            opencode-repair.log \
+            opencode-repair.events.jsonl \
+            analyze.log \
+            test.log \
+            .dn_bot_pr_summary.md \
+            .dn_bot_prompt.txt \
+            .dn_bot_repair_prompt.txt
           git checkout -- opencode.json 2>/dev/null || true
 
       - name: Commit, push to fork, and open fork-only Pull Request
@@ -533,15 +634,39 @@ jobs:
           SUMMARY_LINE: ${{ steps.check.outputs.summary_line }}
         run: |
           set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --step publish_pr \
+            --status started \
+            --pct 94 \
+            --msg "Staging changes and opening fork-only PR on ${GITHUB_REPOSITORY}"
+
           if [ -z "$(git status --porcelain)" ]; then
             echo "Working tree has no changes to commit; skipping branch push and PR."
             echo "No repository changes were produced by the bot run." >> "$GITHUB_STEP_SUMMARY"
+            python3 .github/scripts/bot_progress.py emit \
+              --step publish_pr \
+              --status skipped \
+              --pct 100 \
+              --run-status success \
+              --msg "No repository changes to commit"
             exit 0
           fi
 
           git add -A
           # Double-check no scratch files accidentally got staged.
-          git reset -- .opencode update_report.md update_report.json opencode.log opencode-repair.log analyze.log test.log .dn_bot_pr_summary.md 2>/dev/null || true
+          git reset -- \
+            .opencode \
+            update_report.md \
+            update_report.json \
+            opencode.log \
+            opencode.events.jsonl \
+            opencode-repair.log \
+            opencode-repair.events.jsonl \
+            analyze.log \
+            test.log \
+            .dn_bot_pr_summary.md \
+            .dn_bot_prompt.txt \
+            .dn_bot_repair_prompt.txt 2>/dev/null || true
 
           if git diff --cached --quiet; then
             echo "Nothing staged after cleanup; skipping commit and PR."
@@ -604,12 +729,45 @@ jobs:
           fi
 
           echo "Fork PR ready: $pr_url"
+          python3 .github/scripts/bot_progress.py emit \
+            --step publish_pr \
+            --status done \
+            --pct 100 \
+            --run-status success \
+            --pr-url "$pr_url" \
+            --msg "Fork PR ready: ${pr_url}"
+
           {
             echo "### Fork Pull Request"
             echo ""
             echo "- ${pr_url}"
             echo "- Target: \`${GITHUB_REPOSITORY}@${FORK_BASE_BRANCH}\` (upstream merge to \`${UPSTREAM_REPO}\` is manual)"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Finalize live status on dry-run or failure
+        if: always() && steps.check.outputs.should_run == 'true'
+        env:
+          JOB_STATUS: ${{ job.status }}
+          DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$JOB_STATUS" = "success" ] && [ "$DRY_RUN" = "true" ]; then
+            python3 .github/scripts/bot_progress.py emit \
+              --step publish_pr \
+              --status skipped \
+              --pct 100 \
+              --run-status success \
+              --msg "Dry run succeeded (PR creation skipped)"
+          elif [ "$JOB_STATUS" != "success" ]; then
+            python3 .github/scripts/bot_progress.py emit \
+              --run-status "$JOB_STATUS" \
+              --action "Workflow finished with status: ${JOB_STATUS}" \
+              --ok false
+          fi
+          if [ -f /tmp/dn-bot-progress.json ]; then
+            mkdir -p /tmp/dn-bot-artifacts
+            cp /tmp/dn-bot-progress.json /tmp/dn-bot-artifacts/dn-bot-progress.json
+          fi
 
       - name: Upload bot logs and reports
         if: always() && steps.check.outputs.should_run == 'true'
