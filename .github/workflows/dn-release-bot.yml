@@ -276,8 +276,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Choose model: explicit input -> repo variable -> infer from available API key.
+          # Discover live OpenCode free models so we stay resilient to version bumps
+          # (e.g. opencode/deepseek-v4.1-flash-free -> v4.2) and have fallbacks.
+          available_opencode="$(opencode models opencode 2>/dev/null || true)"
+          echo "Available OpenCode models (free subset):"
+          echo "$available_opencode" | grep -iE 'free|big-pickle' || true
+
+          pick_first_match() {
+            local pattern="$1"
+            echo "$available_opencode" | grep -iE "$pattern" | head -n1 | awk '{print $1}' || true
+          }
+
+          free_deepseek="$(pick_first_match '^opencode/deepseek.*free')"
+          free_deepseek="${free_deepseek:-opencode/deepseek-v4.1-flash-free}"
+          free_muse="$(pick_first_match '^opencode/muse.*free')"
+          free_muse="${free_muse:-opencode/muse-ember-1.1-free}"
+          free_big_pickle="$(pick_first_match '^opencode/big-pickle$')"
+          free_big_pickle="${free_big_pickle:-opencode/big-pickle}"
+
+          # Choose model: explicit input -> repo variable -> paid provider key -> OpenCode free DeepSeek (default).
           model="${INPUT_MODEL:-${VAR_MODEL:-}}"
+          fallbacks=""
           if [ -z "$model" ]; then
             if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
               model="anthropic/claude-sonnet-4-5"
@@ -287,15 +306,18 @@ jobs:
               model="google/gemini-2.5-pro"
             elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
               model="openrouter/anthropic/claude-sonnet-4-5"
-            elif [ -n "${OPENCODE_API_KEY:-}" ]; then
-              model="opencode/claude-sonnet-4-5"
             else
-              echo "::error::No LLM API key secret configured. Set one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OPENCODE_API_KEY (and optionally vars.OPENCODE_MODEL)."
-              exit 1
+              model="$free_deepseek"
+              fallbacks="${free_muse},${free_big_pickle}"
             fi
           fi
+
           echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "fallbacks=$fallbacks" >> "$GITHUB_OUTPUT"
           echo "Using OpenCode model: $model"
+          if [ -n "$fallbacks" ]; then
+            echo "Free fallback models: $fallbacks"
+          fi
 
           # Create ephemeral CI override under .opencode/opencode.json (higher
           # precedence than root opencode.json):
@@ -326,6 +348,7 @@ jobs:
         if: steps.check.outputs.should_run == 'true'
         env:
           OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
           DN_CURRENT: ${{ steps.check.outputs.dn_current }}
           DN_LATEST: ${{ steps.check.outputs.dn_latest }}
           TARGET_DN_RELEASE: ${{ steps.cfg.outputs.target_dn_release }}
@@ -356,12 +379,37 @@ jobs:
           EOF
           )"
 
-          opencode run \
-            --standalone \
-            --auto \
-            --archived \
-            --model "$OPENCODE_MODEL" \
-            "$prompt" 2>&1 | tee opencode.log
+          run_with_fallback() {
+            local log_file="$1"
+            local body="$2"
+            local candidates=("$OPENCODE_MODEL")
+            if [ -n "${OPENCODE_FALLBACKS:-}" ]; then
+              IFS=',' read -r -a extra <<< "$OPENCODE_FALLBACKS"
+              candidates+=("${extra[@]}")
+            fi
+            local rc=1
+            for m in "${candidates[@]}"; do
+              [ -n "$m" ] || continue
+              echo "=== Running OpenCode with model: $m ===" | tee -a "$log_file"
+              set +e
+              opencode run \
+                --standalone \
+                --auto \
+                --archived \
+                --model "$m" \
+                "$body" 2>&1 | tee -a "$log_file"
+              rc=${PIPESTATUS[0]}
+              set -e
+              if [ "$rc" -eq 0 ]; then
+                return 0
+              fi
+              echo "::warning::OpenCode failed with model $m (exit $rc); trying next fallback if available."
+            done
+            return "$rc"
+          }
+
+          : > opencode.log
+          run_with_fallback opencode.log "$prompt"
 
       - name: Verify analyzer and host test suite (pass 1)
         id: verify1
@@ -390,6 +438,7 @@ jobs:
         if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'
         env:
           OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -410,12 +459,31 @@ jobs:
           EOF
           )"
 
-          opencode run \
-            --standalone \
-            --auto \
-            --archived \
-            --model "$OPENCODE_MODEL" \
-            "$repair_prompt" 2>&1 | tee opencode-repair.log
+          candidates=("$OPENCODE_MODEL")
+          if [ -n "${OPENCODE_FALLBACKS:-}" ]; then
+            IFS=',' read -r -a extra <<< "$OPENCODE_FALLBACKS"
+            candidates+=("${extra[@]}")
+          fi
+          : > opencode-repair.log
+          rc=1
+          for m in "${candidates[@]}"; do
+            [ -n "$m" ] || continue
+            echo "=== Running OpenCode repair pass with model: $m ===" | tee -a opencode-repair.log
+            set +e
+            opencode run \
+              --standalone \
+              --auto \
+              --archived \
+              --model "$m" \
+              "$repair_prompt" 2>&1 | tee -a opencode-repair.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              break
+            fi
+            echo "::warning::OpenCode repair failed with model $m (exit $rc); trying next fallback if available."
+          done
+          exit "$rc"
 
       - name: Final verification gate (pass 2)
         if: steps.check.outputs.should_run == 'true' && steps.verify1.outcome == 'failure'

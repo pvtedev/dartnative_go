@@ -34,18 +34,20 @@ In your forked repo:
 - Select **Read and write permissions**
 - Check **Allow GitHub Actions to create and approve pull requests**
 
-### 2. Configure Secrets
+### 2. Configure Secrets (All Optional)
 
-Under **Settings → Secrets and variables → Actions → Secrets**, add **at least one** LLM provider API key for OpenCode:
+By default, the bot uses **OpenCode's free built-in models** (`opencode/deepseek-v4.1-flash-free`, automatically falling back to Muse and Big Pickle) — **no LLM API key secret is required**.
+
+Under **Settings → Secrets and variables → Actions → Secrets**, you can optionally add:
 
 | Secret | Required | Purpose |
 | :--- | :--- | :--- |
-| `ANTHROPIC_API_KEY` | One of the LLM keys | Anthropic Claude models (`anthropic/...`) |
-| `OPENAI_API_KEY` | One of the LLM keys | OpenAI models (`openai/...`) |
-| `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`) | One of the LLM keys | Google Gemini models (`google/...`) |
-| `OPENROUTER_API_KEY` | One of the LLM keys | OpenRouter models (`openrouter/...`) |
-| `OPENCODE_API_KEY` | One of the LLM keys | OpenCode hosted models (`opencode/...`) |
 | `DN_LICENSE_KEY` | Recommended | DartNative `dnk_…` license key (falls back to free demo token if omitted) |
+| `ANTHROPIC_API_KEY` | Optional | Use Anthropic Claude models instead of OpenCode free models |
+| `OPENAI_API_KEY` | Optional | Use OpenAI models instead of OpenCode free models |
+| `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`) | Optional | Use Google Gemini models instead of OpenCode free models |
+| `OPENROUTER_API_KEY` | Optional | Use OpenRouter models instead of OpenCode free models |
+| `OPENCODE_API_KEY` | Optional | OpenCode Console key for paid OpenCode models |
 | `BOT_GITHUB_TOKEN` | Optional | Fine-grained PAT with `contents: write` + `pull_requests: write` on the **fork only**. Needed only if you want bot PRs to automatically trigger other workflows (e.g. `test.yml`, `android.yml`) on the fork, since GitHub does not trigger PR workflows from the default `GITHUB_TOKEN`. |
 
 ### 3. Configure Variables (Optional)
@@ -54,7 +56,7 @@ Under **Settings → Secrets and variables → Actions → Variables**:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `OPENCODE_MODEL` | Auto-selected from configured API key | Exact OpenCode model ID in `provider/model` format (e.g. `anthropic/claude-sonnet-4-5`, `openai/gpt-5`, `google/gemini-2.5-pro`) |
+| `OPENCODE_MODEL` | `opencode/deepseek-v4.1-flash-free` (auto-discovered free DeepSeek, or inferred if a paid API key is set) | Override OpenCode model in `provider/model` format (e.g. `opencode/deepseek-v4.1-flash-free`, `opencode/muse-ember-1.1-free`, `opencode/big-pickle`, `anthropic/claude-sonnet-4-5`) |
 | `UPSTREAM_REPO` | `crazidev/dartnative_go` | Upstream repository to sync `main` from |
 | `UPSTREAM_BRANCH` | `main` | Upstream branch to sync from |
 | `FORK_BASE_BRANCH` | Fork's default branch (`main`) | Target base branch for bot PRs inside the fork |
