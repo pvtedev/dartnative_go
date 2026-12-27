@@ -171,39 +171,50 @@ def cmd_apply(args: argparse.Namespace) -> int:
     raw_head = patch_file.read_bytes()[:200].decode("utf-8", errors="replace")
     is_mailbox = raw_head.startswith("From ") and "\nSubject: " in raw_head
 
-    applied = False
-    if is_mailbox:
-        # Apply as working-tree changes (`git apply --3way`) rather than `git am`
-        # so the workflow's commit/repair steps handle staging uniformly.
-        res = run_git(["apply", "--3way", "--index", str(patch_file)], check=False)
-        if res.returncode == 0:
-            # Unstage so git status reflects clean working-tree edits ready for repair/commit
-            run_git(["reset", "HEAD"], check=False)
-            applied = True
-        else:
-            print(f"::warning::git apply --3way failed on mailbox patch: {res.stderr.strip()}")
-            # Retry via git am --3way then soft reset to keep changes in working tree
+    def try_apply_on_current_head() -> tuple[bool, str]:
+        if is_mailbox:
+            res = run_git(["apply", "--3way", "--index", str(patch_file)], check=False)
+            if res.returncode == 0:
+                run_git(["reset", "HEAD"], check=False)
+                return True, ""
+            run_git(["reset", "--hard", "HEAD"], check=False)
             am = run_git(["am", "--3way", str(patch_file)], check=False)
             if am.returncode == 0:
                 run_git(["reset", "--soft", "HEAD~1"], check=False)
                 run_git(["reset", "HEAD"], check=False)
-                applied = True
-            else:
-                run_git(["am", "--abort"], check=False)
-                print(f"::error::git am --3way also failed: {am.stderr.strip()}", file=sys.stderr)
-    else:
+                return True, ""
+            run_git(["am", "--abort"], check=False)
+            return False, f"{res.stderr.strip()}\n{am.stderr.strip()}"
         res = run_git(["apply", "--3way", str(patch_file)], check=False)
         if res.returncode == 0:
-            applied = True
-        else:
-            res2 = run_git(["apply", "--whitespace=nowarn", str(patch_file)], check=False)
-            if res2.returncode == 0:
-                applied = True
-            else:
-                print(f"::error::Failed to apply patch: {res.stderr.strip()}\n{res2.stderr.strip()}", file=sys.stderr)
+            return True, ""
+        run_git(["reset", "--hard", "HEAD"], check=False)
+        res2 = run_git(["apply", "--whitespace=nowarn", str(patch_file)], check=False)
+        if res2.returncode == 0:
+            return True, ""
+        run_git(["reset", "--hard", "HEAD"], check=False)
+        return False, f"{res.stderr.strip()}\n{res2.stderr.strip()}"
+
+    applied, err_text = try_apply_on_current_head()
+    used_base_sha = False
+    base_sha = str(meta.get("base_sha") or "").strip()
+    if not applied and base_sha:
+        print(
+            f"::warning::Patch did not apply cleanly onto current HEAD (upstream/main likely advanced). "
+            f"Retrying on recorded base_sha {base_sha[:7]}..."
+        )
+        run_git(["fetch", "origin", base_sha], check=False)
+        co = run_git(["checkout", "--force", base_sha], check=False)
+        if co.returncode == 0:
+            applied, err_text = try_apply_on_current_head()
+            used_base_sha = applied
 
     if not applied:
+        print(f"::error::Failed to apply patch: {err_text}", file=sys.stderr)
         return 1
+
+    if used_base_sha:
+        print(f"Applied patch cleanly onto original base_sha {base_sha[:7]}.")
 
     # Restore helpful context files into workspace root if present in the bundle
     for src_name, dst_name in [
