@@ -51,6 +51,10 @@ Future<void> main(List<String> args) async {
       );
       return;
     }
+    if (plan == null ||
+        plan.selected.any((module) => module.name == 'dartnative_ui')) {
+      _augmentBuildkitForSystemChromeExport(primaryFile);
+    }
     final runner = ToolRunner(
       tool: d4rtgenTool,
       executors: createD4rtgenExecutors(),
@@ -185,7 +189,10 @@ Future<void> _formatGeneratedBridges({
 /// every regeneration reintroduces warnings into `dart analyze`. Keeping the
 /// list explicit means a regeneration only rewrites the files that need it
 /// instead of touching every bridge with a cosmetic ignore line. DN-PATCH.
-const _experimentalMemberModules = {'dartnative_hive_bridges.b.dart'};
+const _experimentalMemberModules = {
+  'dartnative_hive_bridges.b.dart',
+  'relaxers.b.dart',
+};
 
 /// Silences `experimental_member_use` in one generated bridge.
 void _addExperimentalMemberUseIgnore(String path) {
@@ -254,6 +261,32 @@ void _applyAstBridgePostFixes({Set<String>? only}) {
     // native ChangeNotifier (a Listenable). Unwrap via D4.validateTarget and
     // return `target` so `final hist = _history.watch<_ClickHistory>(context)`
     // preserves the guest instance.
+    // DartNative 1.17 added `ScreenStates.source` typed via the non-exported
+    // `ScreenState` typedef (`FutureOr<void> Function(BuildContext)`). The
+    // generator expands the typedef but emits bare `BuildContext`, which the
+    // barrel doesn't export unprefixed. Import it explicitly. DN-PATCH.
+    if (content.contains('Function(BuildContext)')) {
+      const buildContextImport =
+          "import 'package:dartnative/src/core.dart' show BuildContext;";
+      if (!content.contains(buildContextImport)) {
+        content = content.replaceFirst(
+          "import 'dart:async';",
+          "import 'dart:async';\n$buildContextImport",
+        );
+      }
+    }
+    // The temporary `system_chrome.dart` barrel used to work around the
+    // generator's export-merge bug is not a guest-facing barrel (the symbols
+    // are exported from `package:dartnative/dartnative.dart` via
+    // `src/widgets.dart`). Drop the extra import from `getImportBlock()` so
+    // generated initialization snippets don't point at an unregistered URI.
+    // DN-PATCH.
+    content = content.replaceAll(
+      RegExp(
+        r'''\n[ \t]*imports\.writeln\(\s*"import 'package:dartnative/src/widgets/system_chrome\.dart';"\s*,?\s*\);''',
+      ),
+      '',
+    );
     content = content.replaceAllMapped(
       RegExp(
         r"final t = target as (\$dartnative_\d+)\.Listenable;\n"
@@ -299,6 +332,14 @@ void _applyAstBridgePostFixes({Set<String>? only}) {
       File('lib/src/interpreter/ast/dartnative_sqlite_bridges.b.dart'),
     );
   }
+  if (want('lib/src/interpreter/ast/relaxers.b.dart')) {
+    _patchAstRelaxers(
+      File('lib/src/interpreter/ast/relaxers.b.dart'),
+    );
+  }
+  // `dartscript.b.dart` is regenerated alongside every module, even though it
+  // has no module outputPath of its own, so always repair it when present.
+  _patchAstDartScript(File('lib/src/interpreter/ast/dartscript.b.dart'));
 
   final dir = Directory('lib/src/interpreter/ast');
   if (dir.existsSync()) {
@@ -357,6 +398,153 @@ void _stripAstFunctionTypedefArity(File file) {
     (_) => '\n',
   );
   if (stripped != content) file.writeAsStringSync(stripped);
+}
+
+/// DN-PATCH: DartNative 1.17 exports `SystemChrome`, `SystemUiOverlayStyle`,
+/// and `SystemUiMode` from `package:dartnative/src/widgets/system_chrome.dart`
+/// through two barrel chains: `widgets.dart` (`hide dnInsertChromeScope`) and
+/// `device_orientation_listener.dart` (`show DeviceOrientation`).
+/// `tom_d4rt_generator`'s `parseExportFiles` lets the restrictive show chain
+/// overwrite the permissive hide-only chain, dropping those three symbols from
+/// `dartnative_bridges.b.dart` (surfacing at runtime as
+/// `Type 'SystemUiOverlayStyle' not found`). Adding the source file itself as
+/// an explicit barrel for `dartnative_ui` makes its export permissive again.
+/// The original `buildkit.yaml` is restored in `main`'s `finally`.
+void _augmentBuildkitForSystemChromeExport(File buildkitFile) {
+  var content = buildkitFile.readAsStringSync();
+  const extraBarrel = 'package:dartnative/src/widgets/system_chrome.dart';
+  if (content.contains(extraBarrel)) return;
+  final updated = content.replaceFirstMapped(
+    RegExp(
+      r'^([ \t]*)- package:dartnative/dartnative\.dart[ \t]*$',
+      multiLine: true,
+    ),
+    (m) => '${m[1]}- $extraBarrel\n${m[0]}',
+  );
+  if (updated != content) buildkitFile.writeAsStringSync(updated);
+}
+
+/// DN-PATCH: adding `system_chrome.dart` as a second barrel for
+/// `dartnative_ui` makes the generator emit a second `registerBridges` call
+/// for that URI that registers the module's *entire* class table (the
+/// generator has no per-source-URI filter within one package). Because
+/// `src/widgets.dart` re-exports `system_chrome.dart`, module re-export
+/// merging then injects every generated class — including `Image` and
+/// `AssetImage` — into the `system_chrome.dart` environment, shadowing the
+/// host's asset-aware overrides registered afterwards. Keep the generated
+/// `SystemChrome`/`SystemUiOverlayStyle`/`SystemUiMode` bridges reachable via
+/// `package:dartnative/dartnative.dart` (which already registers them) and
+/// remove only this duplicate barrel registration. Alias-agnostic and
+/// idempotent: a regenerated file contains the call once; patched output
+/// contains none.
+void _patchAstDartScript(File file) {
+  if (!file.existsSync()) return;
+  final content = file.readAsStringSync();
+  final patched = content.replaceAll(
+    RegExp(
+      r'''\n[ \t]*[A-Za-z_]\w*\.DartnativeUiBridge\.registerBridges\(\s*[A-Za-z_]\w*,\s*'package:dartnative/src/widgets/system_chrome\.dart',\s*\);''',
+    ),
+    '',
+  );
+  if (patched != content) file.writeAsStringSync(patched);
+}
+
+/// Fixes relaxer-generator skew in `relaxers.b.dart`:
+/// - Riverpod 3 `AsyncData` is a `final class` and its `DataKind` `kind`
+///   argument is an internal API; wrap by constructing a real `AsyncData<V>`
+///   instead of extending it, and import the internal `DataKind` type.
+/// - `ProviderOrFamily` is exported from `riverpod/misc.dart`, not the main
+///   barrel the relaxers file imports.
+/// - Hive's `HiveList` is generic with a callback-heavy `List` surface; use a
+///   `dynamic` inner delegate to avoid contravariance errors and restore the
+///   missing optional-parameter defaults + `dart:math` `Random` import.
+/// DN-PATCH.
+void _patchAstRelaxers(File file) {
+  if (!file.existsSync()) return;
+  var content = file.readAsStringSync();
+
+  // 1. AsyncData is final in Riverpod 3: rewrite its relaxer to a real value.
+  if (content.contains(r'class $RelaxedAsyncData')) {
+    content = content.replaceAllMapped(
+      RegExp(
+        r'// -+\n'
+        r'// \$RelaxedAsyncData\n'
+        r'// -+\n\n'
+        r'/// Auto-generated GEN-079 relaxer wrapper for AsyncData<V>\.\n'
+        r'class \$RelaxedAsyncData<V> extends AsyncData<V> \{[\s\S]*?\n\}\n\n',
+      ),
+      (_) => '',
+    );
+    content = content.replaceAllMapped(
+      RegExp(r'\$RelaxedAsyncData<([^<>]+)>\(\s*([A-Za-z_]\w*)\s*,?\s*\)'),
+      (m) =>
+          'AsyncData<${m[1]}>(_coerceToV<${m[1]}>(${m[2]}.value))',
+    );
+  }
+
+  // 2. Internal/companion Riverpod types and `dart:math` used by relaxers.
+  if (!content.contains("import 'dart:math';")) {
+    content = content.replaceFirst(
+      "import 'dart:async';",
+      "import 'dart:async';\nimport 'dart:math';",
+    );
+  }
+  if (content.contains('ProviderOrFamily') &&
+      !content.contains("import 'package:riverpod/misc.dart'")) {
+    content = content.replaceFirst(
+      "import 'package:riverpod_kit/riverpod_kit.dart';",
+      "import 'package:riverpod/misc.dart' show ProviderOrFamily;\n"
+          "import 'package:riverpod_kit/riverpod_kit.dart';",
+    );
+  }
+  if (content.contains('DataKind') &&
+      !content.contains("import 'package:riverpod/src/framework.dart'")) {
+    content = content.replaceFirst(
+      "import 'package:riverpod_kit/riverpod_kit.dart';",
+      "import 'package:riverpod/src/framework.dart' show DataKind;\n"
+          "import 'package:riverpod_kit/riverpod_kit.dart';",
+    );
+  }
+  if (content.contains("import 'package:riverpod/src/framework.dart'")) {
+    const extraIgnores =
+        'implementation_imports, invalid_use_of_internal_member, ';
+    final marker = '// ignore_for_file: ';
+    final idx = content.indexOf(marker);
+    if (idx >= 0) {
+      final lineEnd = content.indexOf('\n', idx);
+      final header = content.substring(idx, lineEnd);
+      if (!header.contains('implementation_imports')) {
+        content = content.replaceFirst(
+          marker,
+          '$marker$extraIgnores',
+        );
+      }
+    }
+  }
+
+  // 3. HiveList wrapper delegate + optional-parameter defaults.
+  content = content.replaceFirst(
+    'class \$RelaxedHiveList<V extends HiveObjectMixin> implements HiveList<V> {\n  final HiveList _inner;',
+    'class \$RelaxedHiveList<V extends HiveObjectMixin> implements HiveList<V> {\n  final dynamic _inner;',
+  );
+  content = content.replaceAll(
+    'int indexOf(V element, [int start])',
+    'int indexOf(V element, [int start = 0])',
+  );
+  content = content.replaceAll(
+    'indexWhere(bool Function(V element) test, [int start])',
+    'indexWhere(bool Function(V element) test, [int start = 0])',
+  );
+  content = content.replaceAll(
+    'void setRange(int start, int end, Iterable<V> iterable, [int skipCount])',
+    'void setRange(int start, int end, Iterable<V> iterable, [int skipCount = 0])',
+  );
+  content = content.replaceAll(
+    'String join([String separator])',
+    "String join([String separator = ''])",
+  );
+
+  file.writeAsStringSync(content);
 }
 
 /// sqflite's `Database.query` family declares nullable named parameters with
