@@ -237,7 +237,7 @@ def update_step(
         step_obj["updated_at"] = now
 
     if pct is not None:
-        computed_pct = max(0, min(100, int(pct)))
+        computed_pct = max(int(state["progress_pct"]), max(0, min(100, int(pct))))
     elif step_id in step_defaults:
         default_pct = step_defaults[step_id][1]
         if status == "done":
