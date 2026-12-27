@@ -220,7 +220,7 @@ jobs:
             echo "::warning::DN_LICENSE_KEY is not set; running with the free demo token."
           fi
 
-          dn_ver="$(dn --version 2>&1 | head -n1 || true)"
+          dn_ver="$(dn --version 2>&1 | grep -m1 '^DartNative ' || dn --version 2>&1 | tail -n1 || true)"
           echo "$dn_ver"
           dn releases || true
 
@@ -602,6 +602,9 @@ jobs:
               cp "$f" "/tmp/dn-bot-artifacts/$f"
             fi
           done
+          if [ -f .dn_bot_pr_summary.md ]; then
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-artifacts/pr_summary.md
+          fi
           if [ -f /tmp/dn-bot-progress.json ]; then
             cp /tmp/dn-bot-progress.json /tmp/dn-bot-artifacts/dn-bot-progress.json
           fi
@@ -682,13 +685,45 @@ jobs:
           # Fetch existing remote bot branch (if any) so --force-with-lease has
           # current lease state. Push strictly to origin (this fork) — never upstream.
           git fetch origin "refs/heads/${BOT_BRANCH}:refs/remotes/origin/${BOT_BRANCH}" 2>/dev/null || true
-          git push --force-with-lease origin "HEAD:${BOT_BRANCH}"
+
+          workflow_deferred=false
+          set +e
+          push_out="$(git push --force-with-lease origin "HEAD:${BOT_BRANCH}" 2>&1)"
+          push_rc=$?
+          set -e
+          echo "$push_out"
+
+          if [ "$push_rc" -ne 0 ]; then
+            if echo "$push_out" | grep -qi "workflows.*permission"; then
+              echo "::warning::Default GITHUB_TOKEN cannot push .github/workflows/* edits. Saving workflow DN_RELEASE diff to the PR body and retrying without .github/workflows/* (set BOT_GITHUB_TOKEN with workflows:write to push workflow updates automatically)."
+              git diff HEAD~1 HEAD -- .github/workflows/ > /tmp/dn-bot-artifacts/workflow_pin_patch.diff || true
+              git checkout HEAD~1 -- .github/workflows/
+              git commit --amend --no-edit
+              workflow_deferred=true
+              git push --force-with-lease origin "HEAD:${BOT_BRANCH}"
+            else
+              exit "$push_rc"
+            fi
+          fi
 
           {
             echo "> **Fork-only automated PR** — Targets \`${GITHUB_REPOSITORY}\` (\`${FORK_BASE_BRANCH}\`) only. Merging back to upstream (\`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\`) is manual."
             echo ""
-            if [ -s /tmp/dn-bot-artifacts/.dn_bot_pr_summary.md ]; then
-              cat /tmp/dn-bot-artifacts/.dn_bot_pr_summary.md
+            if [ "$workflow_deferred" = "true" ] && [ -s /tmp/dn-bot-artifacts/workflow_pin_patch.diff ]; then
+              echo "> [!IMPORTANT]"
+              echo "> GitHub's default \`GITHUB_TOKEN\` cannot push edits under \`.github/workflows/\`. All SDK, plugin, bridge, and \`DN-PATCH\` updates are included in this PR; apply the workflow \`DN_RELEASE\` patch below manually (or add a \`BOT_GITHUB_TOKEN\` secret with \`workflows: write\` for automatic workflow pin updates)."
+              echo ""
+              echo "<details>"
+              echo "<summary>Deferred .github/workflows/ DN_RELEASE patch</summary>"
+              echo ""
+              echo '```diff'
+              cat /tmp/dn-bot-artifacts/workflow_pin_patch.diff
+              echo '```'
+              echo "</details>"
+              echo ""
+            fi
+            if [ -s /tmp/dn-bot-artifacts/pr_summary.md ]; then
+              cat /tmp/dn-bot-artifacts/pr_summary.md
               echo ""
               echo "---"
               echo ""

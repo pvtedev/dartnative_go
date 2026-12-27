@@ -388,23 +388,37 @@ def infer_step_from_command(state: dict[str, Any], tool: str, summary: str) -> N
         return
     low = summary.lower()
     cur = state.get("current_step") or ""
-    if "dn use " in low or "dn precache" in low:
-        if cur != "upgrade_sdk":
-            update_step(state, "upgrade_sdk", "progress", f"Running {summary[:90]}")
-    elif "dn pub upgrade" in low or "dn pub get" in low or "dn pub outdated" in low:
-        if cur not in ("upgrade_plugins", "fix_and_postfix", "verify_suite"):
-            update_step(state, "upgrade_plugins", "progress", f"Running {summary[:90]}")
-    elif "sync_versions.dart" in low or "supported_plugins.md" in low or "version.json" in low:
-        if cur not in ("sync_metadata", "fix_and_postfix", "verify_suite"):
-            update_step(state, "sync_metadata", "progress", f"Updating {summary[:90]}")
+    cur_idx = STEP_INDEX.get(cur, -1)
+
+    def advance(step_id: str, msg: str) -> None:
+        if STEP_INDEX.get(step_id, -1) >= cur_idx:
+            update_step(state, step_id, "progress", msg)
+
+    # Ignore read-only shell inspection commands (cat/grep/sed/head/tail/git diff).
+    if tool in ("bash", "shell") and re.search(
+        r"(?:^|&&\s*|;\s*)(?:cat|grep|rg|sed|head|tail|ls|find|wc|git\s+(?:status|diff|log|show))\b",
+        low,
+    ):
+        return
+
+    if tool in ("bash", "shell") and ("dn use " in low or "dn precache" in low):
+        advance("upgrade_sdk", f"Running {summary[:90]}")
+    elif tool in ("bash", "shell") and ("dn pub upgrade" in low or "dn pub get" in low):
+        advance("upgrade_plugins", f"Running {summary[:90]}")
+    elif "sync_versions.dart" in low or (
+        tool in ("edit", "write")
+        and any(k in low for k in ("supported_plugins.md", "version.json", ".github/workflows/"))
+    ):
+        advance("sync_metadata", f"Updating {summary[:90]}")
     elif "d4rtgen_ast.dart" in low:
         if tool in ("edit", "write"):
-            update_step(state, "fix_and_postfix", "progress", "Updating DN-PATCH post-fixes in tool/d4rtgen_ast.dart")
-        elif cur != "fix_and_postfix":
-            update_step(state, "regen_bridges", "progress", f"Running {summary[:90]}")
-    elif "dn analyze" in low or "dn test" in low or "run_dn_host_tests.py" in low:
-        if cur not in ("verify_suite",):
-            update_step(state, "fix_and_postfix", "progress", f"Testing via {summary[:90]}")
+            advance("fix_and_postfix", "Updating DN-PATCH post-fixes in tool/d4rtgen_ast.dart")
+        elif "dart run tool/d4rtgen_ast.dart" in low:
+            advance("regen_bridges", f"Running {summary[:90]}")
+    elif tool in ("bash", "shell") and (
+        "dn analyze" in low or "run_dn_host_tests.py" in low or "dn test " in low
+    ):
+        advance("fix_and_postfix", f"Running verification: {summary[:80]}")
 
 
 def parse_markers_in_text(state: dict[str, Any], text: str) -> bool:

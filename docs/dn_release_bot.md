@@ -48,7 +48,7 @@ Under **Settings → Secrets and variables → Actions → Secrets**, you can op
 | `GEMINI_API_KEY` (or `GOOGLE_GENERATIVE_AI_API_KEY`) | Optional | Use Google Gemini models instead of OpenCode free models |
 | `OPENROUTER_API_KEY` | Optional | Use OpenRouter models instead of OpenCode free models |
 | `OPENCODE_API_KEY` | Optional | OpenCode Console key for paid OpenCode models |
-| `BOT_GITHUB_TOKEN` | Optional | Fine-grained PAT with `contents: write` + `pull_requests: write` on the **fork only**. Needed only if you want bot PRs to automatically trigger other workflows (e.g. `test.yml`, `android.yml`) on the fork, since GitHub does not trigger PR workflows from the default `GITHUB_TOKEN`. |
+| `BOT_GITHUB_TOKEN` | Optional | Fine-grained PAT with `contents: write`, `pull_requests: write`, and `workflows: write` on the **fork only**. Without it, the bot still pushes all SDK, plugin, bridge, and `DN-PATCH` updates using `GITHUB_TOKEN` and attaches the `.github/workflows/*.yml` `DN_RELEASE` diff inside the PR body for one-step manual apply. |
 
 ### 3. Configure Variables (Optional)
 

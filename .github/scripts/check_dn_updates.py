@@ -535,10 +535,15 @@ def build_report(
                 }
             )
 
-    # Trigger automated runs only for SDK releases, pin drift, or tracked plugin
-    # updates. Untracked new plugins are always reported in the markdown summary
-    # without causing every 3-day cron to re-fire indefinitely.
-    has_updates = bool(dn_changed or dn_pin_drift or plugin_updates)
+    # Trigger automated runs for SDK releases, non-workflow pin drift, or
+    # tracked plugin updates. Untracked new plugins and `.github/workflows/`-only
+    # drift are still reported in the markdown summary without causing repeated
+    # 3-day cron runs when using default GITHUB_TOKEN (which cannot push workflow
+    # file edits).
+    code_pin_drift = any(
+        not src.startswith(".github/workflows/") for src in drifted_pins
+    )
+    has_updates = bool(dn_changed or code_pin_drift or plugin_updates)
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     if dn_changed and dn_latest:

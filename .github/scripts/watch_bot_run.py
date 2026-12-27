@@ -86,6 +86,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--status-branch", default="bot/dn-status", help="Status branch name")
     parser.add_argument("--interval", type=float, default=6.0, help="Poll interval in seconds")
     parser.add_argument("--max-minutes", type=float, default=60.0, help="Maximum watch duration in minutes")
+    parser.add_argument("--since-seq", type=int, default=0, help="Only print events with seq > this value")
     parser.add_argument("--token-env", default="FORK_GH_TOKEN", help="Environment variable holding GitHub token")
     args = parser.parse_args(argv)
 
@@ -94,7 +95,7 @@ def main(argv: list[str]) -> int:
     run_id = int(run["id"])
     print(f"Watching {args.repo} Run #{run['run_number']} (id={run_id}) {run['html_url']}", flush=True)
 
-    last_seq = 0
+    last_seq = args.since_seq
     seen_model = ""
     seen_branch = ""
     deadline = time.monotonic() + (args.max_minutes * 60.0)
