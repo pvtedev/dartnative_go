@@ -170,6 +170,16 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           if [ "$UPSTREAM_REPO" != "$GITHUB_REPOSITORY" ]; then
+            # Try GitHub's native server-side fork sync first (handles upstream
+            # .github/workflows/* commits cleanly even with default GITHUB_TOKEN).
+            if [ "$DRY_RUN" != "true" ] && [ "$IS_RESUME" != "true" ]; then
+              GH_TOKEN="${DN_BOT_STATUS_TOKEN}" gh api \
+                -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" \
+                -f "branch=${FORK_BASE_BRANCH}" >/dev/null 2>&1 && \
+                git fetch origin "$FORK_BASE_BRANCH" && \
+                git reset --hard "origin/${FORK_BASE_BRANCH}" || true
+            fi
+
             upstream_url="https://github.com/${UPSTREAM_REPO}.git"
             if git remote get-url upstream >/dev/null 2>&1; then
               git remote set-url upstream "$upstream_url"
@@ -187,7 +197,7 @@ jobs:
 
             if [ "$DRY_RUN" != "true" ] && [ "$IS_RESUME" != "true" ]; then
               git push origin "HEAD:${FORK_BASE_BRANCH}" || \
-                echo "::warning::Could not push synced ${FORK_BASE_BRANCH} to origin (branch protection?). Continuing on update branch."
+                echo "::warning::Could not push synced ${FORK_BASE_BRANCH} to origin (branch protection or workflow diff?). Continuing on update branch."
             fi
           else
             echo "Running directly in ${UPSTREAM_REPO}; skipping upstream remote sync."
@@ -848,11 +858,16 @@ jobs:
 
           if [ "$push_rc" -ne 0 ]; then
             if echo "$push_out" | grep -qi "workflows.*permission"; then
-              echo "::warning::Default GITHUB_TOKEN cannot push .github/workflows/* edits. Saving workflow DN_RELEASE diff to the PR body and retrying without .github/workflows/* (set BOT_GITHUB_TOKEN with workflows:write to push workflow updates automatically)."
-              git diff HEAD~1 HEAD -- .github/workflows/ > /tmp/dn-bot-artifacts/workflow_pin_patch.diff || true
+              echo "::warning::Default GITHUB_TOKEN cannot push .github/workflows/* edits. Saving workflow DN_RELEASE diff to the PR body, aligning .github/workflows/* with origin/${FORK_BASE_BRANCH}, and retrying push (set BOT_GITHUB_TOKEN with workflows:write to push workflow updates automatically)."
+              git fetch origin "${FORK_BASE_BRANCH}"
+              git diff "origin/${FORK_BASE_BRANCH}" HEAD -- .github/workflows/ > /tmp/dn-bot-artifacts/workflow_pin_patch.diff || true
               cp /tmp/dn-bot-artifacts/workflow_pin_patch.diff /tmp/dn-bot-patch/workflow_pin_patch.diff 2>/dev/null || true
-              git checkout HEAD~1 -- .github/workflows/
-              git commit --amend --no-edit
+              # Re-parent onto current origin/<base> and make .github/workflows/
+              # byte-for-byte identical to origin/<base> so GitHub sees zero workflow edits.
+              git reset --soft "origin/${FORK_BASE_BRANCH}"
+              git rm -rf --quiet -- .github/workflows
+              git checkout "origin/${FORK_BASE_BRANCH}" -- .github/workflows
+              git commit -m "$pr_title"
               workflow_deferred=true
               git push --force-with-lease origin "HEAD:${BOT_BRANCH}"
             else
