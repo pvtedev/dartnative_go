@@ -145,6 +145,45 @@ git push -u origin bot/dn-update-manual
 
 ---
 
+## OpenCode AI Task Runner (`opencode-task.yml`)
+
+Use [`.github/workflows/opencode-task.yml`](../.github/workflows/opencode-task.yml) to dispatch any ad-hoc coding job against **any branch**:
+
+- **Inputs**:
+  - `task` *(required)* — prompt describing the job
+  - `base_branch` — branch to check out and target for PR (defaults to dispatched ref / `main`)
+  - `output_mode` — `pr` (open PR against `base_branch`), `branch_only` (commit & push to new branch only), or `dry_run` (`.patch` artifact only)
+  - `model` / `custom_model` — choose from free/paid presets (`auto` = free DeepSeek) or enter any `provider/model`
+  - `timeout_minutes` — job timeout in minutes (automatically reserves 5m for final commit, `.patch` export, and PR)
+  - `snapshot_interval_minutes` — automatically commit & push `wip(snapshot #N)` checkpoints every N minutes while running (`0` to disable)
+  - `setup_dn_sdk` — install DartNative SDK (`dn`) before starting (optional)
+  - `verify_command` — optional verification command after OpenCode finishes
+- **Branch & Snapshot Lifecycle**:
+  1. Model auto-generates a concise kebab-case branch name (`bot/<slug>`).
+  2. Branch is created and pushed to `origin` **before** running the task.
+  3. Periodic snapshots are committed & pushed while OpenCode works.
+  4. On completion or timeout, all remaining changes are committed & pushed, a recovery `.patch` artifact is uploaded, and either a PR (Draft `[WIP]` if partial) is opened or the branch is left ready.
+
+Example:
+
+```sh
+gh workflow run opencode-task.yml \
+  --repo <fork-owner>/<fork-repo> \
+  -f base_branch=main \
+  -f output_mode=pr \
+  -f model=opencode/deepseek-v4.1-flash-free \
+  -f timeout_minutes=30 \
+  -f snapshot_interval_minutes=10 \
+  -f task="Add unit tests for check_dn_updates.py semver parsing"
+
+# Stream concise live summaries:
+python3 .github/scripts/watch_bot_run.py \
+  --repo <fork-owner>/<fork-repo> \
+  --workflow opencode-task.yml
+```
+
+---
+
 ## Merging Back to Upstream (Manual)
 
 1. Review the bot's PR on your fork (`<fork-owner>/<fork-repo>`), verify the `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, and merge it into the fork's `main`.

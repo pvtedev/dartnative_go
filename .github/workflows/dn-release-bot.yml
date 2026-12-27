@@ -549,10 +549,10 @@ jobs:
           - Current DartNative SDK in dn_plugins.lock: ${DN_CURRENT}
           - Target / Latest DartNative SDK: ${TARGET_DN_RELEASE:-${DN_LATEST}}
 
-          CRITICAL — Live progress reporting:
-          Emit a single-line plain-text marker BEFORE starting each phase/long command and AFTER completing each phase:
-            [DN_BOT] STEP=<step_id> STATUS=<started|progress|done|failed> PCT=<0-100> MSG=<concise description>
-          Step IDs in order: upgrade_sdk (25-35), upgrade_plugins (35-45), sync_metadata (45-52), regen_bridges (52-68), fix_and_postfix (68-80), verify_suite (80-90).
+          Live progress reporting (keep it concise — do NOT spam):
+          Emit ONE single-line marker only when a major phase finishes (or fails):
+            [DN_BOT] STEP=<step_id> STATUS=<done|failed> PCT=<0-100> MSG=<brief summary>
+          Step IDs: upgrade_sdk (35), upgrade_plugins (45), sync_metadata (52), regen_bridges (68), fix_and_postfix (80), verify_suite (90).
 
           Required tasks:
           1. Read update_report.md thoroughly.
@@ -572,7 +572,7 @@ jobs:
             --log opencode.log \
             --events-log opencode.events.jsonl \
             --idle-timeout 900 \
-            --publish-interval 10
+            --publish-interval 45
 
       - name: Verify analyzer and host test suite (pass 1)
         id: verify1
@@ -656,7 +656,7 @@ jobs:
 
           Load @dn-release-bridge-updater (and references/post_fix_patterns.md), inspect analyze.log and test.log (or run \`dn analyze\` and \`python3 .github/scripts/run_dn_host_tests.py test/\` if logs are absent), and fix every remaining analyzer error or test failure.
 
-          Emit \`[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=80 MSG=<short summary>\` before each fix/re-run.
+          Emit ONE \`[DN_BOT] STEP=fix_and_postfix STATUS=done PCT=85 MSG=<short summary>\` when repairs complete.
 
           Remember:
           - Any fix to generated \`lib/src/interpreter/ast/*.b.dart\` files MUST be added as an alias-agnostic, idempotent DN-PATCH in \`tool/d4rtgen_ast.dart\` and verified by re-running \`dart run tool/d4rtgen_ast.dart\`.
@@ -672,7 +672,7 @@ jobs:
             --log opencode-repair.log \
             --events-log opencode-repair.events.jsonl \
             --idle-timeout 900 \
-            --publish-interval 10
+            --publish-interval 45
 
       - name: Final verification gate (pass 2)
         id: verify2

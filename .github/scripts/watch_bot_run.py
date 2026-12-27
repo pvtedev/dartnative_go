@@ -48,7 +48,13 @@ def api_json(repo: str, path: str, token: str | None, *, raw_content: bool = Fal
         return None
 
 
-def find_run(repo: str, token: str | None, run_id: int | None, after_run_id: int | None) -> dict[str, Any]:
+def find_run(
+    repo: str,
+    token: str | None,
+    workflow: str,
+    run_id: int | None,
+    after_run_id: int | None,
+) -> dict[str, Any]:
     if run_id is not None:
         run = api_json(repo, f"/actions/runs/{run_id}", token)
         if not run:
@@ -56,13 +62,13 @@ def find_run(repo: str, token: str | None, run_id: int | None, after_run_id: int
         return run
 
     for _ in range(30):
-        data = api_json(repo, "/actions/workflows/dn-release-bot.yml/runs?per_page=5", token)
+        data = api_json(repo, f"/actions/workflows/{workflow}/runs?per_page=5", token)
         runs = (data or {}).get("workflow_runs", [])
         for r in runs:
             if after_run_id is None or int(r["id"]) > after_run_id:
                 return r
         time.sleep(3)
-    raise SystemExit("Timed out waiting for a new dn-release-bot.yml run to appear.")
+    raise SystemExit(f"Timed out waiting for a new {workflow} run to appear.")
 
 
 def format_event(ev: dict[str, Any]) -> str:
@@ -81,17 +87,18 @@ def format_event(ev: dict[str, Any]) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="Fork repository in owner/repo format")
+    parser.add_argument("--workflow", default="dn-release-bot.yml", help="Workflow filename to watch")
     parser.add_argument("--run-id", type=int, default=None, help="Specific workflow run ID to watch")
     parser.add_argument("--after-run-id", type=int, default=None, help="Watch the first run newer than this ID")
     parser.add_argument("--status-branch", default="bot/dn-status", help="Status branch name")
-    parser.add_argument("--interval", type=float, default=6.0, help="Poll interval in seconds")
+    parser.add_argument("--interval", type=float, default=10.0, help="Poll interval in seconds")
     parser.add_argument("--max-minutes", type=float, default=60.0, help="Maximum watch duration in minutes")
     parser.add_argument("--since-seq", type=int, default=0, help="Only print events with seq > this value")
     parser.add_argument("--token-env", default="FORK_GH_TOKEN", help="Environment variable holding GitHub token")
     args = parser.parse_args(argv)
 
     token = os.environ.get(args.token_env) or os.environ.get("GITHUB_TOKEN") or None
-    run = find_run(args.repo, token, args.run_id, args.after_run_id)
+    run = find_run(args.repo, token, args.workflow, args.run_id, args.after_run_id)
     run_id = int(run["id"])
     print(f"Watching {args.repo} Run #{run['run_number']} (id={run_id}) {run['html_url']}", flush=True)
 

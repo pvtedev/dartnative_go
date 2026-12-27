@@ -24,33 +24,31 @@ For concrete `DN-PATCH` recipes and failure diagnostics, read `references/post_f
 
 ---
 
-## Live Progress Reporting Protocol (Required in Automated Runs)
+## Live Progress Reporting Protocol (Concise Milestones Only)
 
-Whenever you start, advance, or finish a phase — and **immediately BEFORE** running any long command (`dn precache`, `dn pub upgrade`, `dart run tool/d4rtgen_ast.dart`, `dn analyze`, `dn test`) — print a single-line status marker in plain text using this exact format:
+To avoid wasting tokens and flooding listeners, emit `[DN_BOT]` markers **sparingly** — ONLY once when a major phase finishes (or if a phase fails/blocks), targeting **6–8 markers total** for the entire run. Do **NOT** emit markers before/after individual file reads, greps, or minor shell commands.
+
+Format (single line, plain text, `MSG` ≤ 100 chars):
 
 ```text
-[DN_BOT] STEP=<step_id> STATUS=<started|progress|done|failed> PCT=<0-100> MSG=<concise one-line description>
+[DN_BOT] STEP=<step_id> STATUS=<done|progress|failed> PCT=<0-100> MSG=<concise summary of what was accomplished>
 ```
 
-Use these exact `step_id` values and progress ranges:
-
-| `step_id` | `PCT` | When to emit |
+| `step_id` | `PCT` | Emit once when… |
 | :--- | :--- | :--- |
-| `upgrade_sdk` | `25–35` | Switching `dn use <ver>`, verifying `dn releases`, running `dn precache --linux` |
-| `upgrade_plugins` | `35–45` | Running `dn pub upgrade` / `dn pub get` in root & `playground/` |
-| `sync_metadata` | `45–52` | Running `tool/sync_versions.dart`, updating `version.json`, workflow `DN_RELEASE` pins, and `SUPPORTED_PLUGINS.md` |
-| `regen_bridges` | `52–68` | Running `dart run tool/d4rtgen_ast.dart` |
-| `fix_and_postfix` | `68–80` | Diagnosing errors, adding durable `DN-PATCH` post-fixes in `tool/d4rtgen_ast.dart`, re-running generator & tests |
-| `verify_suite` | `80–90` | Running final `dn analyze`, `dn test`, idempotency check, and writing `.dn_bot_pr_summary.md` |
+| `upgrade_sdk` | `35` | `dn use` + `dn precache` complete |
+| `upgrade_plugins` | `45` | `dn pub upgrade` / `dn pub get` (root + `playground/`) complete |
+| `sync_metadata` | `52` | `version.dart`, `version.json`, workflow pins, and `SUPPORTED_PLUGINS.md` are synced |
+| `regen_bridges` | `68` | `dart run tool/d4rtgen_ast.dart` completes |
+| `fix_and_postfix` | `80` | All analyzer/test errors are fixed with durable `DN-PATCH` rules |
+| `verify_suite` | `90` | Final `dn analyze` (0 errors), host tests, idempotency, and `.dn_bot_pr_summary.md` are done |
 
 Example:
 ```text
-[DN_BOT] STEP=regen_bridges STATUS=started PCT=54 MSG=Running full AST bridge regeneration via tool/d4rtgen_ast.dart
-[DN_BOT] STEP=fix_and_postfix STATUS=progress PCT=72 MSG=Adding DN-PATCH for riverpod AsyncData in tool/d4rtgen_ast.dart
-[DN_BOT] STEP=verify_suite STATUS=done PCT=90 MSG=dn analyze (0 errors) and host tests passed; PR summary written
+[DN_BOT] STEP=regen_bridges STATUS=done PCT=68 MSG=Regenerated 34 AST bridges for DartNative 1.17.0
+[DN_BOT] STEP=fix_and_postfix STATUS=done PCT=80 MSG=Added 2 DN-PATCH rules in tool/d4rtgen_ast.dart; 0 analyzer errors
+[DN_BOT] STEP=verify_suite STATUS=done PCT=90 MSG=Host tests green (586 passed) and PR summary written
 ```
-
-Keep each `MSG` under 120 characters on a single line. The CI runner parses these markers alongside your tool calls to stream real-time progress to external listeners.
 
 ---
 

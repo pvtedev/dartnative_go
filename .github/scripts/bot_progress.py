@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Live structured progress emitter and OpenCode JSON-stream runner for dn-release-bot.
+"""Live structured progress emitter and OpenCode JSON-stream runner.
 
 Provides two subcommands:
-  - `emit`: record a workflow step/action transition and publish to the live
+  - `emit`: record a workflow milestone transition and publish to the live
     `bot/dn-status` orphan branch (`status.json` + `status.md`) via GitHub API.
   - `run-opencode`: execute `opencode run --standalone --auto --archived --format json`,
-    parse NDJSON events + `[DN_BOT] ...` step markers in real time, stream readable
-    progress to stdout/logs, publish throttled live updates to `bot/dn-status`,
-    and fall back across free models if a model fails or stalls.
+    filter out noisy read-only tool calls so only valuable summaries and phase
+    milestones are emitted, publish throttled live updates to `bot/dn-status`,
+    optionally commit & push periodic git snapshots while running, enforce both
+    idle and wall-clock timeouts, and fall back across free models if needed.
 
 Stdlib only — requires no pip packages.
 """
@@ -32,9 +33,26 @@ from typing import Any
 
 STATE_PATH = Path(os.environ.get("DN_BOT_STATE_FILE", "/tmp/dn-bot-progress.json"))
 STATUS_BRANCH = os.environ.get("DN_BOT_STATUS_BRANCH", "bot/dn-status")
-MAX_EVENTS = 120
+MAX_EVENTS = 60
 
-STEP_CATALOG: list[tuple[str, str, int]] = [
+SCRATCH_PATHS = {
+    ".opencode",
+    ".opencode/opencode.json",
+    "update_report.md",
+    "update_report.json",
+    "opencode.log",
+    "opencode.events.jsonl",
+    "opencode-repair.log",
+    "opencode-repair.events.jsonl",
+    "analyze.log",
+    "test.log",
+    ".dn_bot_pr_summary.md",
+    ".dn_bot_prompt.txt",
+    ".dn_bot_repair_prompt.txt",
+    "opencode.json",
+}
+
+RELEASE_STEP_CATALOG: list[tuple[str, str, int]] = [
     ("sync_upstream", "Sync upstream main", 5),
     ("setup_sdk", "Install latest DartNative SDK", 15),
     ("discover_updates", "Check DN releases & plugins", 20),
@@ -47,8 +65,20 @@ STEP_CATALOG: list[tuple[str, str, int]] = [
     ("verify_suite", "Verify dn analyze & host tests", 92),
     ("publish_pr", "Commit & open fork-only PR", 100),
 ]
-STEP_INDEX = {sid: idx for idx, (sid, _, _) in enumerate(STEP_CATALOG)}
-STEP_DEFAULTS = {sid: (label, pct) for sid, label, pct in STEP_CATALOG}
+
+TASK_STEP_CATALOG: list[tuple[str, str, int]] = [
+    ("setup_env", "Prepare repo, SDK & OpenCode CLI", 10),
+    ("create_branch", "Auto-generate & push task branch", 20),
+    ("run_task", "Execute AI task (with snapshots)", 75),
+    ("verify_task", "Run optional verification command", 88),
+    ("finalize_commit", "Commit remaining changes & push", 95),
+    ("publish_pr", "Open PR or finalize branch", 100),
+]
+
+STEP_CATALOGS = {
+    "release": RELEASE_STEP_CATALOG,
+    "task": TASK_STEP_CATALOG,
+}
 
 DN_BOT_MARKER_RE = re.compile(
     r"\[DN_BOT\]\s+"
@@ -59,19 +89,52 @@ DN_BOT_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
+NOISY_TOOLS = {
+    "read",
+    "glob",
+    "grep",
+    "list",
+    "ls",
+    "todoread",
+    "todowrite",
+    "websearch",
+    "webfetch",
+}
+
+VALUABLE_SHELL_RE = re.compile(
+    r"(?:^|&&\s*|;\s*)(?:"
+    r"dn\s+(?:use|pub|precache|analyze|test|build|create|upgrade|install)"
+    r"|dart\s+(?:run|test|analyze|format|pub|compile)"
+    r"|flutter\s+"
+    r"|python3\s+\.github/scripts/"
+    r"|npm\s+|pnpm\s+|yarn\s+|bun\s+|cargo\s+|go\s+|make\b|pytest\b"
+    r"|git\s+(?:commit|push|checkout|merge|rebase|apply|am)\b"
+    r"|gh\s+"
+    r")",
+    re.IGNORECASE,
+)
+
+CD_PREFIX_RE = re.compile(r"^cd\s+\S+\s*&&\s*")
+
 
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def default_state() -> dict[str, Any]:
+def get_catalog(workflow_type: str) -> list[tuple[str, str, int]]:
+    return STEP_CATALOGS.get(workflow_type, RELEASE_STEP_CATALOG)
+
+
+def default_state(workflow_type: str = "release") -> dict[str, Any]:
     run_id = os.environ.get("GITHUB_RUN_ID", "local")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
     run_url = f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id != "local" else ""
     now = utc_now()
+    catalog = get_catalog(workflow_type)
     return {
         "schema": "dn-bot-progress/v1",
+        "workflow_type": workflow_type,
         "run_id": run_id,
         "run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
         "run_url": run_url,
@@ -87,15 +150,17 @@ def default_state() -> dict[str, Any]:
         "updated_at": now,
         "seq": 0,
         "pr_url": "",
+        "snapshots": 0,
+        "stats": {"edits": 0, "commands": 0, "reads": 0},
         "steps": [
             {"id": sid, "label": label, "status": "pending", "pct": pct, "msg": "", "updated_at": ""}
-            for sid, label, pct in STEP_CATALOG
+            for sid, label, pct in catalog
         ],
         "events": [],
     }
 
 
-def load_state() -> dict[str, Any]:
+def load_state(workflow_type: str = "release") -> dict[str, Any]:
     if STATE_PATH.exists():
         try:
             data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
@@ -103,7 +168,7 @@ def load_state() -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    return default_state()
+    return default_state(workflow_type)
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -134,7 +199,7 @@ def update_step(
     branch: str | None = None,
     model: str | None = None,
     pr_url: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     if branch:
         state["branch"] = branch
     if model:
@@ -144,6 +209,10 @@ def update_step(
     if run_status:
         state["status"] = run_status
 
+    catalog = get_catalog(state.get("workflow_type", "release"))
+    step_index = {sid: idx for idx, (sid, _, _) in enumerate(catalog)}
+    step_defaults = {sid: (label, p) for sid, label, p in catalog}
+
     now = utc_now()
     step_obj = None
     for s in state["steps"]:
@@ -152,7 +221,14 @@ def update_step(
             break
     if step_obj is None:
         label = step_id.replace("_", " ").capitalize()
-        step_obj = {"id": step_id, "label": label, "status": status, "pct": pct or state["progress_pct"], "msg": msg, "updated_at": now}
+        step_obj = {
+            "id": step_id,
+            "label": label,
+            "status": status,
+            "pct": pct or state["progress_pct"],
+            "msg": msg,
+            "updated_at": now,
+        }
         state["steps"].append(step_obj)
     else:
         step_obj["status"] = status
@@ -162,25 +238,39 @@ def update_step(
 
     if pct is not None:
         computed_pct = max(0, min(100, int(pct)))
-    elif step_id in STEP_DEFAULTS:
-        default_pct = STEP_DEFAULTS[step_id][1]
+    elif step_id in step_defaults:
+        default_pct = step_defaults[step_id][1]
         if status == "done":
             computed_pct = max(int(state["progress_pct"]), default_pct)
         elif status == "started":
-            idx = STEP_INDEX.get(step_id, 0)
-            prev_pct = STEP_CATALOG[idx - 1][2] if idx > 0 else 0
+            idx = step_index.get(step_id, 0)
+            prev_pct = catalog[idx - 1][2] if idx > 0 else 0
             computed_pct = max(int(state["progress_pct"]), prev_pct)
         else:
             computed_pct = int(state["progress_pct"])
     else:
         computed_pct = int(state["progress_pct"])
 
+    # Deduplicate back-to-back identical step messages
+    final_msg = (msg or step_obj["label"]).strip()[:140]
+    events = state.get("events", [])
+    if events:
+        last = events[-1]
+        if (
+            last.get("kind") == "step"
+            and last.get("step") == step_id
+            and last.get("status") == status
+            and last.get("msg") == final_msg
+        ):
+            state["progress_pct"] = computed_pct
+            return None
+
     state["progress_pct"] = computed_pct
     state["current_step"] = step_id
-    if msg:
-        state["current_msg"] = msg
+    if final_msg:
+        state["current_msg"] = final_msg
     if status in ("started", "progress"):
-        state["current_action"] = msg or step_obj["label"]
+        state["current_action"] = final_msg
 
     return append_event(
         state,
@@ -189,7 +279,7 @@ def update_step(
             "step": step_id,
             "status": status,
             "pct": computed_pct,
-            "msg": msg or step_obj["label"],
+            "msg": final_msg,
         },
     )
 
@@ -201,9 +291,22 @@ def record_action(
     *,
     ok: bool | None = None,
     detail: str = "",
-) -> dict[str, Any]:
-    clean_summary = " ".join(summary.split())[:180]
+) -> dict[str, Any] | None:
+    clean_summary = " ".join(summary.split())[:140]
     state["current_action"] = f"{tool}: {clean_summary}" if clean_summary else tool
+
+    # Deduplicate consecutive identical action summaries
+    events = state.get("events", [])
+    if events:
+        last = events[-1]
+        if (
+            last.get("kind") == "action"
+            and last.get("tool") == tool
+            and last.get("summary") == clean_summary
+            and last.get("ok") == ok
+        ):
+            return None
+
     ev: dict[str, Any] = {
         "kind": "action",
         "step": state.get("current_step") or "",
@@ -214,7 +317,7 @@ def record_action(
     if ok is not None:
         ev["ok"] = ok
     if detail:
-        ev["detail"] = detail[:200]
+        ev["detail"] = detail[:180]
     return append_event(state, ev)
 
 
@@ -223,8 +326,9 @@ def render_status_md(state: dict[str, Any]) -> str:
     filled = round(pct / 5)
     bar = "#" * filled + "-" * (20 - filled)
     icons = {"done": "x", "started": "~", "progress": "~", "failed": "!", "skipped": "-", "pending": " "}
+    stats = state.get("stats") or {}
     lines = [
-        "# DartNative Release Bot — Live Status",
+        "# OpenCode Bot — Live Status",
         "",
         f"- **Status:** `{state.get('status', 'running')}` (`[{bar}] {pct}%`)",
         f"- **Run:** {state.get('run_url') or state.get('run_id')}",
@@ -232,6 +336,7 @@ def render_status_md(state: dict[str, Any]) -> str:
         f"- **Model:** `{state.get('model') or 'pending'}`",
         f"- **Current Step:** `{state.get('current_step') or 'starting'}` — {state.get('current_msg') or ''}",
         f"- **Last Action:** `{state.get('current_action') or 'idle'}`",
+        f"- **Activity:** edits={stats.get('edits', 0)}, commands={stats.get('commands', 0)}, snapshots={state.get('snapshots', 0)}",
         f"- **Updated (UTC):** `{state.get('updated_at')}`",
     ]
     if state.get("pr_url"):
@@ -241,16 +346,15 @@ def render_status_md(state: dict[str, Any]) -> str:
         mark = icons.get(s.get("status", "pending"), " ")
         msg = f" — {s['msg']}" if s.get("msg") else ""
         lines.append(f"- `[{mark}]` **{s['label']}** (`{s['id']}`: `{s['status']}`){msg}")
-    lines.extend(["", "## Recent Actions", ""])
-    recent = state.get("events", [])[-20:]
-    for ev in recent:
+    lines.extend(["", "## Key Summary Events", ""])
+    for ev in state.get("events", [])[-25:]:
         ts = ev.get("ts", "")[11:19]
         if ev.get("kind") == "step":
             lines.append(f"- `{ts}` **[{ev.get('pct', 0):3d}%] {ev.get('step')} ({ev.get('status')})**: {ev.get('msg')}")
         else:
             status_tag = ""
             if "ok" in ev:
-                status_tag = " (ok)" if ev["ok"] else " (failed)"
+                status_tag = " (ok)" if ev["ok"] else " (FAILED)"
             lines.append(f"- `{ts}` `[{ev.get('tool')}]` {ev.get('summary')}{status_tag}")
     lines.append("")
     return "\n".join(lines)
@@ -348,15 +452,15 @@ def publish_status_branch(state: dict[str, Any]) -> bool:
 
 
 def summarize_tool_use(part: dict[str, Any]) -> tuple[str, str, bool | None]:
-    tool = str(part.get("tool") or part.get("name") or "tool")
-    state = part.get("state") if isinstance(part.get("state"), dict) else {}
-    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+    tool = str(part.get("tool") or part.get("name") or "tool").lower()
+    st = part.get("state") if isinstance(part.get("state"), dict) else {}
+    inp = st.get("input") if isinstance(st.get("input"), dict) else {}
     if not inp and isinstance(part.get("input"), dict):
         inp = part["input"]
 
-    title = str(state.get("title") or "")
-    status = str(state.get("status") or "")
-    metadata = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+    title = str(st.get("title") or "")
+    status = str(st.get("status") or "")
+    metadata = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
     exit_code = metadata.get("exit")
     ok: bool | None = None
     if status == "error":
@@ -364,61 +468,37 @@ def summarize_tool_use(part: dict[str, Any]) -> tuple[str, str, bool | None]:
     elif status == "completed":
         ok = (exit_code == 0) if isinstance(exit_code, int) else True
 
+    cwd_prefix = os.getcwd().rstrip("/") + "/"
     if tool in ("bash", "shell"):
         cmd = str(inp.get("command") or title or "")
-        summary = cmd.splitlines()[0].strip() if cmd else "shell command"
-    elif tool in ("read", "edit", "write", "multiedit"):
+        first = cmd.splitlines()[0].strip() if cmd else "shell command"
+        summary = CD_PREFIX_RE.sub("", first)
+    elif tool in ("read", "edit", "write", "multiedit", "patch"):
         path = str(inp.get("filePath") or inp.get("file_path") or inp.get("path") or title or "")
+        if path.startswith(cwd_prefix):
+            path = path[len(cwd_prefix) :]
         summary = path or tool
     elif tool in ("grep", "glob"):
-        pat = str(inp.get("pattern") or title or "")
-        summary = pat or tool
+        summary = str(inp.get("pattern") or title or tool)
     elif tool == "skill":
-        sid = str(inp.get("id") or inp.get("name") or title or "")
-        summary = sid or "load skill"
+        summary = str(inp.get("id") or inp.get("name") or title or "load skill")
     else:
-        summary = title or str(inp)[:120] or tool
+        summary = title or str(inp)[:100] or tool
 
-    return tool, summary[:180], ok
+    return tool, summary[:140], ok
 
 
-def infer_step_from_command(state: dict[str, Any], tool: str, summary: str) -> None:
-    """Heuristically advance step state if the model didn't emit an explicit [DN_BOT] marker."""
-    if tool not in ("bash", "shell", "edit", "write"):
-        return
-    low = summary.lower()
-    cur = state.get("current_step") or ""
-    cur_idx = STEP_INDEX.get(cur, -1)
-
-    def advance(step_id: str, msg: str) -> None:
-        if STEP_INDEX.get(step_id, -1) >= cur_idx:
-            update_step(state, step_id, "progress", msg)
-
-    # Ignore read-only shell inspection commands (cat/grep/sed/head/tail/git diff).
-    if tool in ("bash", "shell") and re.search(
-        r"(?:^|&&\s*|;\s*)(?:cat|grep|rg|sed|head|tail|ls|find|wc|git\s+(?:status|diff|log|show))\b",
-        low,
-    ):
-        return
-
-    if tool in ("bash", "shell") and ("dn use " in low or "dn precache" in low):
-        advance("upgrade_sdk", f"Running {summary[:90]}")
-    elif tool in ("bash", "shell") and ("dn pub upgrade" in low or "dn pub get" in low):
-        advance("upgrade_plugins", f"Running {summary[:90]}")
-    elif "sync_versions.dart" in low or (
-        tool in ("edit", "write")
-        and any(k in low for k in ("supported_plugins.md", "version.json", ".github/workflows/"))
-    ):
-        advance("sync_metadata", f"Updating {summary[:90]}")
-    elif "d4rtgen_ast.dart" in low:
-        if tool in ("edit", "write"):
-            advance("fix_and_postfix", "Updating DN-PATCH post-fixes in tool/d4rtgen_ast.dart")
-        elif "dart run tool/d4rtgen_ast.dart" in low:
-            advance("regen_bridges", f"Running {summary[:90]}")
-    elif tool in ("bash", "shell") and (
-        "dn analyze" in low or "run_dn_host_tests.py" in low or "dn test " in low
-    ):
-        advance("fix_and_postfix", f"Running verification: {summary[:80]}")
+def is_valuable_action(tool: str, summary: str, ok: bool | None) -> bool:
+    """Filter out noisy read-only inspection calls; keep only meaningful progress."""
+    if ok is False:
+        return True
+    if tool in NOISY_TOOLS:
+        return False
+    if tool in ("skill", "edit", "write", "multiedit", "patch", "task", "snapshot"):
+        return True
+    if tool in ("bash", "shell"):
+        return bool(VALUABLE_SHELL_RE.search(summary))
+    return True
 
 
 def parse_markers_in_text(state: dict[str, Any], text: str) -> bool:
@@ -432,9 +512,86 @@ def parse_markers_in_text(state: dict[str, Any], text: str) -> bool:
         status = m.group(2).lower()
         pct = int(m.group(3)) if m.group(3) else None
         msg = m.group(4).strip()
-        update_step(state, step_id, status, msg, pct)
-        matched_any = True
+        if update_step(state, step_id, status, msg, pct) is not None:
+            matched_any = True
     return matched_any
+
+
+def commit_and_push_snapshot(
+    state: dict[str, Any],
+    snapshot_branch: str,
+    push_enabled: bool,
+) -> bool:
+    """Commit & push a checkpoint snapshot of non-scratch changes while OpenCode runs."""
+    st = subprocess.run(
+        ["git", "status", "--porcelain"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if st.returncode != 0 or not st.stdout.strip():
+        return False
+
+    paths: list[str] = []
+    for line in st.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        if rel in SCRATCH_PATHS or rel.startswith(".opencode/") or rel.startswith(".github/workflows/"):
+            continue
+        paths.append(rel)
+
+    if not paths:
+        return False
+
+    for rel in paths:
+        if Path(rel).exists():
+            subprocess.run(["git", "add", "--", rel], check=False)
+        else:
+            subprocess.run(["git", "rm", "--cached", "--ignore-unmatch", "--", rel], check=False)
+
+    diff_check = subprocess.run(["git", "diff", "--cached", "--quiet"], check=False)
+    if diff_check.returncode == 0:
+        return False
+
+    snap_num = int(state.get("snapshots", 0)) + 1
+    step = state.get("current_step") or "task"
+    pct = int(state.get("progress_pct", 0))
+    commit_msg = f"wip(snapshot #{snap_num}): {step} ({pct}%)"
+    cm = subprocess.run(
+        ["git", "commit", "-m", commit_msg],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if cm.returncode != 0:
+        return False
+
+    pushed_note = ""
+    if push_enabled and snapshot_branch:
+        pr = subprocess.run(
+            ["git", "push", "origin", f"HEAD:{snapshot_branch}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        pushed_note = f" -> origin/{snapshot_branch}" if pr.returncode == 0 else " (local commit only; push failed)"
+
+    state["snapshots"] = snap_num
+    record_action(
+        state,
+        "snapshot",
+        f"Checkpoint #{snap_num}: {len(paths)} file(s) committed{pushed_note}",
+        ok=True,
+    )
+    save_state(state)
+    publish_status_branch(state)
+    return True
 
 
 def run_single_model(
@@ -444,10 +601,14 @@ def run_single_model(
     log_path: Path,
     events_log_path: Path,
     idle_timeout: int,
+    max_runtime: int,
     publish_interval: float,
+    snapshot_interval: int,
+    snapshot_branch: str,
+    snapshot_push: bool,
 ) -> int:
     state["model"] = model
-    record_action(state, "opencode", f"Starting session with model {model}")
+    record_action(state, "opencode", f"Session started ({model})")
     save_state(state)
     publish_status_branch(state)
 
@@ -473,10 +634,21 @@ def run_single_model(
     )
     assert proc.stdout is not None
 
-    last_activity = time.monotonic()
-    last_publish = time.monotonic()
+    started_at = time.monotonic()
+    last_activity = started_at
+    last_publish = started_at
+    last_snapshot = started_at
     dirty = False
     saw_error = False
+    stats = state.setdefault("stats", {"edits": 0, "commands": 0, "reads": 0})
+
+    def terminate_proc() -> None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            time.sleep(3)
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
     with (
         log_path.open("a", encoding="utf-8") as human_log,
@@ -490,6 +662,25 @@ def run_single_model(
             ready, _, _ = select.select([fd], [], [], 5.0)
             now = time.monotonic()
 
+            # Periodic snapshot checkpoint (if enabled)
+            if snapshot_interval > 0 and (now - last_snapshot) >= snapshot_interval:
+                last_snapshot = now
+                if commit_and_push_snapshot(state, snapshot_branch, snapshot_push):
+                    last_publish = now
+                    dirty = False
+
+            # Wall-clock timeout (leaves buffer for workflow final commit & PR)
+            if max_runtime > 0 and (now - started_at) >= max_runtime:
+                msg = f"Reached wall-clock budget ({max_runtime}s) on {model}; saving remaining changes"
+                print(f"::warning::{msg}", flush=True)
+                human_log.write(f"[WALL_TIMEOUT] {msg}\n")
+                human_log.flush()
+                record_action(state, "timeout", msg, ok=False)
+                save_state(state)
+                publish_status_branch(state)
+                terminate_proc()
+                return 124
+
             if ready:
                 line = proc.stdout.readline()
                 if not line:
@@ -501,14 +692,14 @@ def run_single_model(
                 if not stripped:
                     continue
 
-                step_changed = False
+                major_change = False
                 try:
                     ev = json.loads(stripped)
                 except json.JSONDecodeError:
                     human_log.write(line)
                     human_log.flush()
                     if parse_markers_in_text(state, stripped):
-                        step_changed = True
+                        major_change = True
                         dirty = True
                     continue
 
@@ -520,18 +711,26 @@ def run_single_model(
 
                 if ev_type == "tool_use":
                     tool, summary, ok = summarize_tool_use(part)
-                    record_action(state, tool, summary, ok=ok)
-                    infer_step_from_command(state, tool, summary)
+                    if tool in ("edit", "write", "multiedit", "patch"):
+                        stats["edits"] = int(stats.get("edits", 0)) + 1
+                    elif tool in ("bash", "shell"):
+                        stats["commands"] = int(stats.get("commands", 0)) + 1
+                    elif tool in NOISY_TOOLS:
+                        stats["reads"] = int(stats.get("reads", 0)) + 1
+
                     human_log.write(f"[{utc_now()[11:19]}] [{tool}] {summary} (ok={ok})\n")
                     human_log.flush()
-                    dirty = True
+
+                    if is_valuable_action(tool, summary, ok):
+                        if record_action(state, tool, summary, ok=ok) is not None:
+                            dirty = True
                 elif ev_type == "text":
                     text = str(part.get("text") or ev.get("text") or "")
                     if text:
                         human_log.write(text + ("\n" if not text.endswith("\n") else ""))
                         human_log.flush()
                         if parse_markers_in_text(state, text):
-                            step_changed = True
+                            major_change = True
                             dirty = True
                 elif ev_type == "step_start":
                     sid = ev.get("sessionID") or part.get("sessionID")
@@ -550,13 +749,15 @@ def run_single_model(
                         or ev
                     )
                     saw_error = True
-                    record_action(state, "error", err_msg[:180], ok=False)
+                    record_action(state, "error", err_msg[:140], ok=False)
                     human_log.write(f"[ERROR] {err_msg}\n")
                     human_log.flush()
-                    step_changed = True
+                    major_change = True
                     dirty = True
 
-                if step_changed or (dirty and (now - last_publish) >= publish_interval):
+                if (major_change and (now - last_publish) >= 10.0) or (
+                    dirty and (now - last_publish) >= publish_interval
+                ):
                     save_state(state)
                     publish_status_branch(state)
                     last_publish = now
@@ -572,17 +773,12 @@ def run_single_model(
                 if idle_timeout > 0 and (now - last_activity) >= idle_timeout:
                     msg = f"OpenCode idle for {idle_timeout}s on {model}; terminating stalled session"
                     print(f"::warning::{msg}", flush=True)
-                    human_log.write(f"[TIMEOUT] {msg}\n")
+                    human_log.write(f"[IDLE_TIMEOUT] {msg}\n")
                     human_log.flush()
                     record_action(state, "timeout", msg, ok=False)
                     save_state(state)
                     publish_status_branch(state)
-                    try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                        time.sleep(3)
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    terminate_proc()
                     return 124
 
     rc = proc.wait()
@@ -595,7 +791,7 @@ def run_single_model(
 
 
 def cmd_emit(args: argparse.Namespace) -> int:
-    state = default_state() if args.reset else load_state()
+    state = default_state(args.workflow_type) if args.reset else load_state(args.workflow_type)
     if args.action:
         record_action(state, args.tool or "workflow", args.action, ok=args.ok)
     if args.step:
@@ -628,7 +824,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
 
 
 def cmd_run_opencode(args: argparse.Namespace) -> int:
-    state = load_state()
+    state = load_state(args.workflow_type)
     prompt = Path(args.prompt_file).read_text(encoding="utf-8")
     candidates = [args.model]
     if args.fallbacks:
@@ -648,10 +844,17 @@ def cmd_run_opencode(args: argparse.Namespace) -> int:
             log_path=log_path,
             events_log_path=events_log_path,
             idle_timeout=args.idle_timeout,
+            max_runtime=args.max_runtime,
             publish_interval=args.publish_interval,
+            snapshot_interval=args.snapshot_interval,
+            snapshot_branch=args.snapshot_branch,
+            snapshot_push=args.snapshot_push,
         )
         if rc == 0:
             return 0
+        # If we hit wall-clock budget, stop immediately so workflow can commit remaining edits
+        if rc == 124 and args.max_runtime > 0:
+            return 124
         print(f"::warning::OpenCode exited {rc} with model {m}; trying next fallback if available.", flush=True)
     return rc
 
@@ -662,6 +865,7 @@ def main(argv: list[str]) -> int:
 
     p_emit = sub.add_parser("emit", help="Emit a step or action update and publish live status")
     p_emit.add_argument("--reset", action="store_true", help="Initialize a fresh run state")
+    p_emit.add_argument("--workflow-type", choices=("release", "task"), default="release")
     p_emit.add_argument("--step", default=None)
     p_emit.add_argument("--status", default=None)
     p_emit.add_argument("--pct", type=int, default=None)
@@ -675,14 +879,19 @@ def main(argv: list[str]) -> int:
     p_emit.add_argument("--pr-url", default=None)
     p_emit.add_argument("--no-publish", action="store_true")
 
-    p_run = sub.add_parser("run-opencode", help="Run OpenCode with JSON streaming & live progress")
+    p_run = sub.add_parser("run-opencode", help="Run OpenCode with filtered live progress & snapshots")
+    p_run.add_argument("--workflow-type", choices=("release", "task"), default="release")
     p_run.add_argument("--model", required=True)
     p_run.add_argument("--fallbacks", default="")
     p_run.add_argument("--prompt-file", required=True)
     p_run.add_argument("--log", default="opencode.log")
     p_run.add_argument("--events-log", default="opencode.events.jsonl")
     p_run.add_argument("--idle-timeout", type=int, default=900)
-    p_run.add_argument("--publish-interval", type=float, default=10.0)
+    p_run.add_argument("--max-runtime", type=int, default=0)
+    p_run.add_argument("--publish-interval", type=float, default=45.0)
+    p_run.add_argument("--snapshot-interval", type=int, default=0)
+    p_run.add_argument("--snapshot-branch", default="")
+    p_run.add_argument("--snapshot-push", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "emit":

@@ -1,0 +1,706 @@
+name: OpenCode AI Task Runner
+
+# Run an OpenCode AI coding job against ANY branch:
+#   - Select target base branch, model (or custom provider/model), and timeout
+#   - Auto-generates a descriptive branch name via the model
+#   - Creates and pushes the new branch BEFORE running the task
+#   - Commits & pushes periodic snapshots while the task runs
+#   - Commits whatever changes are left on completion or timeout (and exports .patch)
+#   - Either opens a Pull Request against `base_branch` or leaves commits on the new branch
+#
+# Watch live progress (low-noise summaries):
+#   python3 .github/scripts/watch_bot_run.py --repo <owner>/<repo> --workflow opencode-task.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Task / prompt for OpenCode to execute"
+        required: true
+        type: string
+      base_branch:
+        description: "Base branch to branch from and target for PR (empty = dispatched ref / default branch)"
+        required: false
+        default: ""
+        type: string
+      output_mode:
+        description: "How to publish results: open a PR, push to a new branch only, or dry run (.patch only)"
+        required: false
+        default: "pr"
+        type: choice
+        options:
+          - pr
+          - branch_only
+          - dry_run
+      model:
+        description: "OpenCode model preset ('auto' uses free DeepSeek or configured paid API key)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - opencode/deepseek-v4.1-flash-free
+          - opencode/muse-ember-1.1-free
+          - opencode/big-pickle
+          - anthropic/claude-sonnet-4-5
+          - openai/gpt-5
+          - google/gemini-2.5-pro
+      custom_model:
+        description: "Optional custom provider/model ID (overrides the model dropdown above)"
+        required: false
+        default: ""
+        type: string
+      timeout_minutes:
+        description: "Total job timeout in minutes (e.g. 20, 45, 90; ~5m reserved for final commit & PR)"
+        required: false
+        default: "45"
+        type: string
+      snapshot_interval_minutes:
+        description: "Commit & push progress snapshots every N minutes while running (0 = disable periodic snapshots)"
+        required: false
+        default: "10"
+        type: string
+      setup_dn_sdk:
+        description: "Install DartNative SDK (`dn`) and run `dn pub get` before starting the task"
+        required: false
+        default: false
+        type: boolean
+      verify_command:
+        description: "Optional verification shell command to run after OpenCode finishes (e.g. 'dn analyze')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+  pull-requests: write
+
+env:
+  DN_SDK_URL: https://cdn.dartnative.com/dn_infra/sdk/latest/dn-sdk.tar.gz
+  # Lock `gh` to the current repository so PRs never target an upstream repo.
+  GH_REPO: ${{ github.repository }}
+  DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+  DN_BOT_STATUS_BRANCH: bot/dn-status
+
+jobs:
+  task:
+    name: OpenCode Task (${{ inputs.output_mode || 'pr' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(inputs.timeout_minutes || '45') }}
+
+    steps:
+      - name: Resolve task configuration
+        id: cfg
+        env:
+          INPUT_BASE_BRANCH: ${{ inputs.base_branch }}
+          DISPATCH_REF: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_OUTPUT_MODE: ${{ inputs.output_mode }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_CUSTOM_MODEL: ${{ inputs.custom_model }}
+          INPUT_TIMEOUT_MIN: ${{ inputs.timeout_minutes }}
+          INPUT_SNAPSHOT_MIN: ${{ inputs.snapshot_interval_minutes }}
+          INPUT_SETUP_DN: ${{ inputs.setup_dn_sdk }}
+          INPUT_VERIFY_CMD: ${{ inputs.verify_command }}
+        run: |
+          set -euo pipefail
+          base_branch="${INPUT_BASE_BRANCH:-${DISPATCH_REF:-${DEFAULT_BRANCH:-main}}}"
+          output_mode="${INPUT_OUTPUT_MODE:-pr}"
+
+          timeout_min="${INPUT_TIMEOUT_MIN:-45}"
+          if ! [[ "$timeout_min" =~ ^[0-9]+$ ]] || [ "$timeout_min" -lt 8 ]; then
+            timeout_min=45
+          fi
+          # Reserve 5 minutes for final commit, .patch export, and PR creation.
+          max_runtime_sec=$(( (timeout_min - 5) * 60 ))
+          if [ "$max_runtime_sec" -lt 180 ]; then
+            max_runtime_sec=180
+          fi
+
+          snap_min="${INPUT_SNAPSHOT_MIN:-10}"
+          if ! [[ "$snap_min" =~ ^[0-9]+$ ]]; then
+            snap_min=10
+          fi
+          snapshot_sec=$(( snap_min * 60 ))
+
+          chosen_model="${INPUT_CUSTOM_MODEL:-${INPUT_MODEL:-auto}}"
+
+          echo "base_branch=$base_branch" >> "$GITHUB_OUTPUT"
+          echo "output_mode=$output_mode" >> "$GITHUB_OUTPUT"
+          echo "requested_model=$chosen_model" >> "$GITHUB_OUTPUT"
+          echo "timeout_min=$timeout_min" >> "$GITHUB_OUTPUT"
+          echo "max_runtime_sec=$max_runtime_sec" >> "$GITHUB_OUTPUT"
+          echo "snapshot_sec=$snapshot_sec" >> "$GITHUB_OUTPUT"
+          echo "setup_dn_sdk=${INPUT_SETUP_DN:-false}" >> "$GITHUB_OUTPUT"
+          echo "verify_command=$INPUT_VERIFY_CMD" >> "$GITHUB_OUTPUT"
+
+          echo "Repository:       ${GITHUB_REPOSITORY}"
+          echo "Base branch:      ${base_branch}"
+          echo "Output mode:      ${output_mode}"
+          echo "Requested model:  ${chosen_model}"
+          echo "Timeout:          ${timeout_min}m (OpenCode budget: ${max_runtime_sec}s)"
+          echo "Snapshot every:   ${snap_min}m (${snapshot_sec}s)"
+          echo "Setup dn SDK:     ${INPUT_SETUP_DN:-false}"
+
+      - name: Check out base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.base_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Initialize live status & git identity
+        id: init
+        env:
+          BASE_BRANCH: ${{ steps.cfg.outputs.base_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "opencode-task-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          base_sha="$(git rev-parse HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+          python3 .github/scripts/bot_progress.py emit \
+            --reset \
+            --workflow-type task \
+            --step setup_env \
+            --status started \
+            --pct 5 \
+            --msg "Checked out ${BASE_BRANCH} at ${base_sha:0:7}; preparing environment"
+
+      - name: Resolve DartNative SDK cache key
+        id: cache-inputs
+        if: steps.cfg.outputs.setup_dn_sdk == 'true'
+        run: |
+          set -euo pipefail
+          sdk_sha="$(curl -fsSL --retry 3 --retry-all-errors "$DN_SDK_URL.sha256" | cut -d' ' -f1)"
+          echo "sdk=$sdk_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache DartNative SDK
+        id: cache-dn-sdk
+        if: steps.cfg.outputs.setup_dn_sdk == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/zero
+          key: dn-bot-sdk-${{ runner.os }}-${{ steps.cache-inputs.outputs.sdk }}
+          restore-keys: |
+            dn-bot-sdk-${{ runner.os }}-
+
+      - name: Cache pub packages
+        if: steps.cfg.outputs.setup_dn_sdk == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: dn-bot-pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'dn_plugins.lock') }}
+          restore-keys: |
+            dn-bot-pub-${{ runner.os }}-
+
+      - name: Install DartNative SDK (optional)
+        if: steps.cfg.outputs.setup_dn_sdk == 'true'
+        env:
+          CACHE_HIT: ${{ steps.cache-dn-sdk.outputs.cache-hit }}
+          DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/zero/bin:$PATH"
+          if [ "$CACHE_HIT" = "true" ] && [ -x "$HOME/zero/bin/dn" ]; then
+            echo "Using cached DartNative SDK."
+          else
+            curl -fsSL --retry 3 --retry-all-errors https://cdn.dartnative.com/install.sh | sh
+          fi
+          echo "$HOME/zero/bin" >> "$GITHUB_PATH"
+
+          if [ -n "${DN_LICENSE_KEY:-}" ]; then
+            dn config --license-key "$DN_LICENSE_KEY"
+          fi
+          dn pub get
+          dn --version
+
+      - name: Install & configure OpenCode CLI
+        id: opencode-cfg
+        env:
+          REQUESTED_MODEL: ${{ steps.cfg.outputs.requested_model }}
+          VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
+            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
+            npm install --global @opencode/cli
+          fi
+          if [ -d "$HOME/.opencode/bin" ]; then
+            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.opencode/bin:$PATH"
+          fi
+          opencode --version
+
+          available_opencode="$(opencode models opencode 2>/dev/null || true)"
+          pick_first_match() {
+            local pattern="$1"
+            echo "$available_opencode" | grep -iE "$pattern" | head -n1 | awk '{print $1}' || true
+          }
+          free_deepseek="$(pick_first_match '^opencode/deepseek.*free')"
+          free_deepseek="${free_deepseek:-opencode/deepseek-v4.1-flash-free}"
+          free_muse="$(pick_first_match '^opencode/muse.*free')"
+          free_muse="${free_muse:-opencode/muse-ember-1.1-free}"
+          free_big_pickle="$(pick_first_match '^opencode/big-pickle$')"
+          free_big_pickle="${free_big_pickle:-opencode/big-pickle}"
+
+          model="$REQUESTED_MODEL"
+          fallbacks=""
+          if [ "$model" = "auto" ] || [ -z "$model" ]; then
+            if [ -n "${VAR_MODEL:-}" ]; then
+              model="$VAR_MODEL"
+            elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+              model="anthropic/claude-sonnet-4-5"
+            elif [ -n "${OPENAI_API_KEY:-}" ]; then
+              model="openai/gpt-5"
+            elif [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_GENERATIVE_AI_API_KEY:-}" ]; then
+              model="google/gemini-2.5-pro"
+            elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+              model="openrouter/anthropic/claude-sonnet-4-5"
+            else
+              model="$free_deepseek"
+              fallbacks="${free_muse},${free_big_pickle}"
+            fi
+          elif [[ "$model" == opencode/* ]]; then
+            fallbacks="${free_muse},${free_big_pickle}"
+          fi
+
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "fallbacks=$fallbacks" >> "$GITHUB_OUTPUT"
+          echo "Selected OpenCode model: $model"
+
+          mkdir -p .opencode
+          cat > .opencode/opencode.json <<'EOF'
+          {
+            "$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "dartnative": {
+                "enabled": false
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step setup_env \
+            --status done \
+            --pct 10 \
+            --model "$model" \
+            --msg "Environment ready with model ${model}"
+
+      - name: Auto-generate branch name via model & create branch before task
+        id: branch
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          TASK_TEXT: ${{ inputs.task }}
+          OUTPUT_MODE: ${{ steps.cfg.outputs.output_mode }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          # Ask the selected model for a concise, descriptive git branch slug.
+          slug_prompt="Output ONLY a single concise git branch slug (lowercase letters, digits, hyphens only; 2-5 words; max 36 chars; no prefix, no quotes, no explanation) summarizing this coding task: ${TASK_TEXT}"
+          set +e
+          raw_slug="$(timeout 45 opencode run --standalone --auto --archived --model "$OPENCODE_MODEL" "$slug_prompt" 2>/dev/null | grep -vE '^\s*(>|build ·|$)' | tail -n 5)"
+          set -e
+
+          # Extract the cleanest slug-looking token/line
+          slug="$(printf '%s\n' "$raw_slug" \
+            | tr -d '`*"'\''' \
+            | sed 's|.*/||' \
+            | tr '[:upper:]' '[:lower:]' \
+            | sed -E 's/[^a-z0-9-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//' \
+            | awk 'length($0) >= 3 { line=$0 } END { print line }' \
+            | cut -c1-36 \
+            | sed -E 's/-+$//')"
+
+          if [ -z "$slug" ]; then
+            slug="task-$(date -u +%Y%m%d-%H%M)"
+          fi
+
+          branch_name="bot/${slug}"
+          # Avoid clobbering an existing remote branch from a prior run.
+          if git ls-remote --exit-code --heads origin "$branch_name" >/dev/null 2>&1; then
+            branch_name="${branch_name}-${GITHUB_RUN_NUMBER}"
+          fi
+
+          git checkout -B "$branch_name"
+          echo "name=$branch_name" >> "$GITHUB_OUTPUT"
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+          echo "Created task branch: $branch_name"
+
+          if [ "$OUTPUT_MODE" != "dry_run" ]; then
+            git push -u origin "HEAD:${branch_name}"
+            echo "Pushed initial branch ${branch_name} to origin before running task."
+          fi
+
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step create_branch \
+            --status done \
+            --pct 20 \
+            --branch "$branch_name" \
+            --msg "Created & pushed branch ${branch_name} before task execution"
+
+      - name: Run OpenCode AI task (with periodic snapshot commits)
+        id: run-task
+        continue-on-error: true
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          BASE_BRANCH: ${{ steps.cfg.outputs.base_branch }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name }}
+          OUTPUT_MODE: ${{ steps.cfg.outputs.output_mode }}
+          MAX_RUNTIME_SEC: ${{ steps.cfg.outputs.max_runtime_sec }}
+          SNAPSHOT_SEC: ${{ steps.cfg.outputs.snapshot_sec }}
+          TASK_TEXT: ${{ inputs.task }}
+          VERIFY_CMD: ${{ steps.cfg.outputs.verify_command }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step run_task \
+            --status started \
+            --pct 25 \
+            --msg "Running OpenCode task on ${BOT_BRANCH}"
+
+          cat > .dn_bot_prompt.txt <<EOF
+          You are running in automated CI on branch \`${BOT_BRANCH}\` (branched from \`${BASE_BRANCH}\`).
+
+          ## Task
+          ${TASK_TEXT}
+
+          ## Rules
+          1. Complete the task cleanly and verify your changes (run relevant tests/checks${VERIFY_CMD:+, including: \`${VERIFY_CMD}\`}).
+          2. Write a concise Markdown summary of what you changed, what passed, and any remaining TODOs to \`.dn_bot_pr_summary.md\`.
+          3. Progress reporting (keep it brief — do NOT spam): emit AT MOST 3–4 milestone lines total using:
+             [DN_BOT] STEP=run_task STATUS=progress PCT=<30-75> MSG=<concise summary of milestone>
+          4. Do NOT edit \`opencode.json\`, do NOT run \`git push\`, and do NOT create a PR — the workflow automatically commits periodic snapshots during execution, commits any remaining edits at the end, and handles PR/branch publishing.
+          EOF
+
+          snap_args=()
+          if [ "$SNAPSHOT_SEC" -gt 0 ] && [ "$OUTPUT_MODE" != "dry_run" ]; then
+            snap_args=(
+              --snapshot-interval "$SNAPSHOT_SEC"
+              --snapshot-branch "$BOT_BRANCH"
+              --snapshot-push
+            )
+          fi
+
+          python3 .github/scripts/bot_progress.py run-opencode \
+            --workflow-type task \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_prompt.txt \
+            --log opencode.log \
+            --events-log opencode.events.jsonl \
+            --idle-timeout 900 \
+            --max-runtime "$MAX_RUNTIME_SEC" \
+            --publish-interval 45 \
+            "${snap_args[@]}"
+
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step run_task \
+            --status done \
+            --pct 75 \
+            --msg "OpenCode finished task execution"
+
+      - name: Run optional verification command
+        id: verify
+        if: always() && steps.cfg.outputs.verify_command != ''
+        continue-on-error: true
+        env:
+          VERIFY_CMD: ${{ steps.cfg.outputs.verify_command }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step verify_task \
+            --status started \
+            --pct 80 \
+            --msg "Running verification: ${VERIFY_CMD}"
+
+          bash -lc "$VERIFY_CMD" 2>&1 | tee verify.log
+
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step verify_task \
+            --status done \
+            --pct 88 \
+            --msg "Verification command passed"
+
+      - name: Clean up ephemeral files & export recovery .patch
+        if: always()
+        env:
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name }}
+          TASK_SLUG: ${{ steps.branch.outputs.slug }}
+          RUN_OUTCOME: ${{ steps.run-task.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dn-bot-artifacts /tmp/dn-bot-patch
+          for f in opencode.log opencode.events.jsonl verify.log; do
+            if [ -f "$f" ]; then
+              cp "$f" "/tmp/dn-bot-artifacts/$f"
+              cp "$f" "/tmp/dn-bot-patch/$f"
+            fi
+          done
+          if [ -f .dn_bot_pr_summary.md ]; then
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-artifacts/pr_summary.md
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-patch/pr_summary.md
+          fi
+
+          rm -f .opencode/opencode.json
+          rmdir .opencode 2>/dev/null || true
+          rm -f opencode.log opencode.events.jsonl verify.log .dn_bot_pr_summary.md .dn_bot_prompt.txt
+          git checkout -- opencode.json 2>/dev/null || true
+
+          verify_flag=()
+          if [ "$RUN_OUTCOME" = "success" ] && [ "$VERIFY_OUTCOME" != "failure" ]; then
+            verify_flag=(--verify-passed)
+          fi
+
+          python3 .github/scripts/patch_resume.py export \
+            --out-dir /tmp/dn-bot-patch \
+            --base-sha "$BASE_SHA" \
+            --bot-branch "$BOT_BRANCH" \
+            --summary-line "task: ${TASK_SLUG}" \
+            "${verify_flag[@]}"
+
+      - name: Commit remaining changes, push branch, and optionally open PR
+        id: publish
+        if: always() && steps.cfg.outputs.output_mode != 'dry_run' && steps.branch.outputs.name != ''
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ steps.cfg.outputs.base_branch }}
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          BOT_BRANCH: ${{ steps.branch.outputs.name }}
+          TASK_SLUG: ${{ steps.branch.outputs.slug }}
+          TASK_TEXT: ${{ inputs.task }}
+          OUTPUT_MODE: ${{ steps.cfg.outputs.output_mode }}
+          RUN_OUTCOME: ${{ steps.run-task.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step finalize_commit \
+            --status started \
+            --pct 92 \
+            --msg "Committing remaining changes on ${BOT_BRANCH}"
+
+          is_partial="false"
+          if [ "$RUN_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" = "failure" ]; then
+            is_partial="true"
+          fi
+
+          # Stage and commit whatever changes remain after snapshots
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git reset -- .opencode opencode.log opencode.events.jsonl verify.log .dn_bot_pr_summary.md .dn_bot_prompt.txt 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              if [ "$is_partial" = "true" ]; then
+                git commit -m "wip(bot): save remaining changes for ${TASK_SLUG} (partial/timeout)"
+              else
+                git commit -m "chore(bot): ${TASK_SLUG}"
+              fi
+            fi
+          fi
+
+          commits_ahead="$(git rev-list --count "${BASE_SHA}..HEAD")"
+          if [ "$commits_ahead" -eq 0 ]; then
+            echo "No changes were committed on ${BOT_BRANCH}; skipping push and PR."
+            python3 .github/scripts/bot_progress.py emit \
+              --workflow-type task \
+              --step publish_pr \
+              --status skipped \
+              --pct 100 \
+              --run-status "$([ "$is_partial" = "true" ] && echo failure || echo success)" \
+              --msg "No file changes produced on ${BOT_BRANCH}"
+            exit 0
+          fi
+
+          # Push strictly to origin (current repo), handling GITHUB_TOKEN workflow restriction gracefully.
+          workflow_deferred="false"
+          set +e
+          push_out="$(git push origin "HEAD:${BOT_BRANCH}" 2>&1)"
+          push_rc=$?
+          set -e
+          echo "$push_out"
+
+          if [ "$push_rc" -ne 0 ]; then
+            if echo "$push_out" | grep -qi "workflows.*permission"; then
+              echo "::warning::Default GITHUB_TOKEN cannot push .github/workflows/* edits. Saving workflow diff to PR body and aligning .github/workflows/* with origin/${BASE_BRANCH}."
+              git fetch origin "${BASE_BRANCH}"
+              git diff "origin/${BASE_BRANCH}" HEAD -- .github/workflows/ > /tmp/dn-bot-artifacts/workflow_pin_patch.diff || true
+              git reset --soft "origin/${BASE_BRANCH}"
+              git rm -rf --quiet -- .github/workflows
+              git checkout "origin/${BASE_BRANCH}" -- .github/workflows
+              git commit -m "chore(bot): ${TASK_SLUG}"
+              workflow_deferred="true"
+              git push --force-with-lease origin "HEAD:${BOT_BRANCH}"
+            else
+              exit "$push_rc"
+            fi
+          fi
+
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step finalize_commit \
+            --status done \
+            --pct 95 \
+            --msg "Pushed ${commits_ahead} commit(s) to origin/${BOT_BRANCH}"
+
+          branch_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/${BOT_BRANCH}"
+          compare_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${BASE_BRANCH}...${BOT_BRANCH}"
+
+          if [ "$OUTPUT_MODE" = "branch_only" ]; then
+            echo "Branch-only mode: commits pushed to ${branch_url}"
+            python3 .github/scripts/bot_progress.py emit \
+              --workflow-type task \
+              --step publish_pr \
+              --status skipped \
+              --pct 100 \
+              --run-status "$([ "$is_partial" = "true" ] && echo failure || echo success)" \
+              --msg "Committed & pushed to ${BOT_BRANCH} (branch_only mode)"
+            {
+              echo "### Task Branch Ready (Branch-Only Mode)"
+              echo ""
+              echo "- Branch: [\`${BOT_BRANCH}\`](${branch_url})"
+              echo "- Compare: ${compare_url}"
+              echo "- Commits: \`${commits_ahead}\`"
+              echo "- Model: \`${OPENCODE_MODEL}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Open or update Pull Request strictly against THIS repo's base_branch
+          pr_title="bot: ${TASK_SLUG}"
+          draft_args=()
+          if [ "$is_partial" = "true" ]; then
+            pr_title="[WIP] bot: ${TASK_SLUG}"
+            draft_args=(--draft)
+          fi
+
+          {
+            echo "> Automated OpenCode task targeting \`${GITHUB_REPOSITORY}@${BASE_BRANCH}\` using \`${OPENCODE_MODEL}\`."
+            if [ "$is_partial" = "true" ]; then
+              echo "> **Partial / WIP**: OpenCode timed out or verification failed; all snapshots and remaining changes were committed so you can continue from \`${BOT_BRANCH}\`."
+            fi
+            echo ""
+            echo "### Prompt"
+            echo ""
+            echo "> ${TASK_TEXT}"
+            echo ""
+            if [ "$workflow_deferred" = "true" ] && [ -s /tmp/dn-bot-artifacts/workflow_pin_patch.diff ]; then
+              echo "<details><summary>Deferred .github/workflows/ patch</summary>"
+              echo ""
+              echo '```diff'
+              cat /tmp/dn-bot-artifacts/workflow_pin_patch.diff
+              echo '```'
+              echo "</details>"
+              echo ""
+            fi
+            if [ -s /tmp/dn-bot-artifacts/pr_summary.md ]; then
+              echo "### Summary"
+              echo ""
+              cat /tmp/dn-bot-artifacts/pr_summary.md
+            fi
+          } > /tmp/dn-bot-artifacts/pr_body.md
+
+          existing_pr="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --base "$BASE_BRANCH" \
+            --head "$BOT_BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // ""')"
+
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$pr_title" \
+              --body-file /tmp/dn-bot-artifacts/pr_body.md
+            pr_url="$(gh pr view "$existing_pr" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          else
+            pr_url="$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base "$BASE_BRANCH" \
+              --head "$BOT_BRANCH" \
+              --title "$pr_title" \
+              --body-file /tmp/dn-bot-artifacts/pr_body.md \
+              "${draft_args[@]}")"
+          fi
+
+          echo "Pull Request ready: $pr_url"
+          python3 .github/scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step publish_pr \
+            --status done \
+            --pct 100 \
+            --run-status "$([ "$is_partial" = "true" ] && echo failure || echo success)" \
+            --pr-url "$pr_url" \
+            --msg "PR ready: ${pr_url}"
+
+          {
+            echo "### Pull Request"
+            echo ""
+            echo "- ${pr_url}"
+            echo "- Base: \`${GITHUB_REPOSITORY}@${BASE_BRANCH}\`"
+            echo "- Head: \`${BOT_BRANCH}\` (${commits_ahead} commit(s))"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload recovery .patch bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-task-patch-${{ github.run_id }}
+          path: /tmp/dn-bot-patch/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload task logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-task-logs-${{ github.run_id }}
+          path: /tmp/dn-bot-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Fail job if OpenCode task or verification failed
+        if: steps.run-task.outcome != 'success' || steps.verify.outcome == 'failure'
+        run: |
+          echo "::error::OpenCode task or verification did not fully succeed (run=${{ steps.run-task.outcome }}, verify=${{ steps.verify.outcome }}). All snapshot & remaining edits were committed to ${{ steps.branch.outputs.name }} and saved in opencode-task-patch-${{ github.run_id }}."
+          exit 1
