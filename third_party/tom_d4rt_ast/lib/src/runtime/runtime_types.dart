@@ -1826,6 +1826,15 @@ class InterpretedClass implements Callable, RuntimeType {
     if (other is NullableRuntimeType) {
       return isSubtypeOf(other.inner, value: value);
     }
+    // Hot reload may have replaced this declaration (and/or `other`'s) with a
+    // new class object under the same ClassCell. Subtype relations must walk
+    // the CURRENT inheritance graph, not the stale one captured at creation:
+    // `class B extends A` edited to `class B {}` makes a pre-reload B no
+    // longer a subtype of A.
+    final self = classCell?.current ?? this;
+    if (other is InterpretedClass) {
+      other = other.classCell?.current ?? other;
+    }
     // A concrete class satisfies a type parameter exactly when it satisfies the
     // parameter's bound; an unbounded `T` (implicitly `T extends Object?`)
     // accepts anything. Without this, a generic function whose type argument is
@@ -1834,18 +1843,19 @@ class InterpretedClass implements Callable, RuntimeType {
     // placeholder `T` ("A value of type 'MediaType' can't be returned ...").
     if (other is TypeParameter) {
       final bound = other.bound;
-      return bound == null || isSubtypeOf(bound, value: value);
+      return bound == null || self.isSubtypeOf(bound, value: value);
     }
     if (other is AppliedRuntimeType) {
       final base = other.baseType;
       if (base is InterpretedClass) {
+        final currentBase = base.classCell?.current ?? base;
         final selfArgs = value is InterpretedInstance &&
-                value.klass.isSameClassAs(this)
+                value.klass.isSameClassAs(currentBase)
             ? value.typeArguments
             : null;
-        final resolvedArgs = isSameClassAs(base)
+        final resolvedArgs = self.isSameClassAs(currentBase)
             ? selfArgs
-            : resolveSuperTypeArgs(base, selfArgs);
+            : self.resolveSuperTypeArgs(currentBase, selfArgs);
         if (resolvedArgs != null &&
             resolvedArgs.length == other.typeArguments.length) {
           for (int i = 0; i < resolvedArgs.length; i++) {
@@ -1859,15 +1869,15 @@ class InterpretedClass implements Callable, RuntimeType {
           }
           return true;
         }
-        if (isSameClassAs(base)) {
+        if (self.isSameClassAs(currentBase)) {
           return true;
         }
       }
-      return isSubtypeOf(base, value: value);
+      return self.isSubtypeOf(base, value: value);
     }
     if (other is! InterpretedClass && other is! BridgedClass) return false;
     final visited = HashSet<InterpretedClass>.identity();
-    final pending = <InterpretedClass>[this];
+    final pending = <InterpretedClass>[self];
     while (pending.isNotEmpty) {
       final klass = pending.removeLast();
       if (!visited.add(klass)) continue;
@@ -2780,10 +2790,24 @@ class InterpretedInstance implements RuntimeValue {
     if (typeAnnotation != null &&
         visitor != null &&
         !identical(_classObject, k)) {
+      // Bind the current class's type parameters to this instance's written
+      // type arguments so a generic field's annotation (`List<T>`, a typedef
+      // over `T`, ...) is checked against the instantiated type rather than
+      // the raw declaration environment where `T` resolves to `dynamic`.
+      Environment fieldEnv = found.declClass.classDefinitionEnvironment;
+      final typeArgs = typeArguments;
+      final typeParams = k.typeParameterNames;
+      if (typeArgs != null && typeArgs.isNotEmpty) {
+        final bound = Environment(enclosing: fieldEnv);
+        for (var i = 0; i < typeParams.length && i < typeArgs.length; i++) {
+          bound.define(typeParams[i], typeArgs[i]);
+        }
+        fieldEnv = bound;
+      }
       final message = visitor.typeMismatchForReloadedRead(
         typeAnnotation,
         value,
-        found.declClass.classDefinitionEnvironment,
+        fieldEnv,
       );
       if (message != null) throw D4rtTypeError("$message of '$name'");
       return;
