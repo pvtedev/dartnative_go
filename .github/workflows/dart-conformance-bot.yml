@@ -81,9 +81,10 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 concurrency:
-  group: dart-conformance-bot-${{ inputs.base_branch || 'feat/dart-conformance-suite' }}
+  group: dart-conformance-bot-${{ inputs.base_branch || 'feat/dart-conformance-suite' }}-${{ inputs.filter || inputs.suite || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -719,6 +720,7 @@ jobs:
             existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BOT_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number // empty')"
             if [ -n "$existing_pr" ]; then
               gh pr edit "$existing_pr" --repo "$GITHUB_REPOSITORY" --title "$pr_title" --body-file /tmp/pr_body.md
+              pr_num="$existing_pr"
               pr_url="https://github.com/${GITHUB_REPOSITORY}/pull/${existing_pr}"
             else
               pr_url="$(gh pr create \
@@ -727,8 +729,55 @@ jobs:
                 --head "$BOT_BRANCH" \
                 --title "$pr_title" \
                 --body-file /tmp/pr_body.md)"
+              pr_num="${pr_url##*/}"
             fi
             echo "Fork PR ready: $pr_url"
+
+            stop_reason="$(cat /tmp/opencode_stop_reason 2>/dev/null || true)"
+            if [ -n "$pr_num" ] && { [ -n "$stop_reason" ] || [ "$verified" != "true" ]; }; then
+              head_short="$(git rev-parse --short HEAD)"
+              diff_stat="$(git diff --stat "${BASE_SHA}..HEAD" 2>/dev/null | tail -n 25 || true)"
+              {
+                echo "<!-- OPENCODE_CONTINUATION_HANDOFF -->"
+                if [ "$stop_reason" = "usage_limit" ]; then
+                  echo "### Continuation Handoff (OpenCode Usage Limit Reached)"
+                  echo ""
+                  echo "OpenCode hit its usage limit and paused cleanly after pushing **${ahead}** commit(s) to \`${BOT_BRANCH}\` (HEAD: \`${head_short}\`)."
+                elif [ "$stop_reason" = "timeout" ]; then
+                  echo "### Continuation Handoff (Time Budget Reached)"
+                  echo ""
+                  echo "OpenCode reached its time budget and pushed **${ahead}** partial commit(s) to \`${BOT_BRANCH}\` (HEAD: \`${head_short}\`)."
+                else
+                  echo "### Continuation Handoff (Verification Pending)"
+                  echo ""
+                  echo "Partial changes (**${ahead}** commit(s), HEAD: \`${head_short}\`) were pushed to \`${BOT_BRANCH}\`, but full verification did not pass cleanly."
+                fi
+                echo ""
+                echo "#### What To Do Next"
+                echo "1. Continue from HEAD \`${head_short}\` on \`${BOT_BRANCH}\` — do **not** redo work already committed."
+                echo "2. Target conformance filter: \`${TARGET_FILTER}\`"
+                echo "3. Fix any analyzer errors, regressions, or remaining failing tests in \`${TARGET_FILTER}\` using fast filtered runs (\`dart run bin/run_conformance.dart --filter \"${TARGET_FILTER}\" -v\`)."
+                echo "4. Run \`dart analyze\`, \`dart test test/conformance_harness_test.dart\`, and full AOT \`--check-baseline\` (0 regressions), then refresh \`reports/baseline.json\` & \`reports/REPORT.md\`."
+                echo ""
+                if [ -n "$diff_stat" ]; then
+                  echo "#### Files Modified So Far"
+                  echo '```text'
+                  echo "$diff_stat"
+                  echo '```'
+                  echo ""
+                fi
+                if [ -f /tmp/conformance_delta.md ]; then
+                  cat /tmp/conformance_delta.md
+                  echo ""
+                fi
+                echo "#### Resume Command"
+                echo "Comment the following on this PR once quota resets (or with a different model) to pick up right where it stopped:"
+                echo '```text'
+                echo "/opencode dart=true timeout=45 continue"
+                echo '```'
+              } > /tmp/pr_handoff_comment.md
+              gh pr comment "$pr_num" --repo "$GITHUB_REPOSITORY" --body-file /tmp/pr_handoff_comment.md || true
+            fi
           fi
 
           run_st="succeeded"

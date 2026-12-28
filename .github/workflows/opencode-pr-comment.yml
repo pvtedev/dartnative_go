@@ -75,9 +75,9 @@ jobs:
           fi
           gh api -X POST "$react_endpoint" -f content=eyes >/dev/null 2>&1 || true
 
-          # Fetch full PR metadata & changed files list
+          # Fetch full PR metadata, changed files list, and comments
           pr_json="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --json number,title,body,headRefName,baseRefName,headRepository,state,files)"
+            --json number,title,body,headRefName,baseRefName,headRepository,state,files,comments)"
 
           head_ref="$(echo "$pr_json" | jq -r '.headRefName')"
           base_ref="$(echo "$pr_json" | jq -r '.baseRefName')"
@@ -90,9 +90,12 @@ jobs:
             exit 1
           fi
 
-          # Save PR body & changed files to /tmp for the prompt
+          # Save PR body, changed files, and latest continuation handoff comment (if any)
           echo "$pr_json" | jq -r '.body // ""' > /tmp/pr_body_orig.txt
           echo "$pr_json" | jq -r '.files[].path' > /tmp/pr_changed_files.txt
+          echo "$pr_json" | jq -r '
+            [.comments[] | select(.body | contains("OPENCODE_CONTINUATION_HANDOFF")) | .body] | last // ""
+          ' > /tmp/pr_handoff_prev.md
 
           # Parse inline options (model=..., timeout=..., dn=..., dart=...) and extract clean instruction
           python3 - <<'PY' > /tmp/parsed_opts.env
@@ -449,6 +452,11 @@ jobs:
             echo "${changed_files}"
             echo '```'
             echo ""
+            if [ -s /tmp/pr_handoff_prev.md ]; then
+              echo "## Previous Run Handoff (Pick Up From Here)"
+              cat /tmp/pr_handoff_prev.md
+              echo ""
+            fi
             if [ -n "$pr_body_snippet" ]; then
               echo "## PR Description (excerpt)"
               echo "${pr_body_snippet}"
@@ -536,12 +544,27 @@ jobs:
             fi
           fi
 
-          # Build concise reply comment on the PR
+          # Build concise reply comment on the PR (with continuation handoff on usage_limit/timeout/failure)
+          stop_reason="$(cat /tmp/opencode_stop_reason 2>/dev/null || true)"
+          diff_stat="$(git diff --stat "${BASE_SHA}..HEAD" 2>/dev/null | tail -n 25 || true)"
+          orig_instruction="$(cat /tmp/user_instruction.txt 2>/dev/null || true)"
+
           {
+            if [ -n "$stop_reason" ] || [ "$AI_OUTCOME" != "success" ]; then
+              echo "<!-- OPENCODE_CONTINUATION_HANDOFF -->"
+            fi
             if [ "$AI_OUTCOME" = "success" ] && [ "$pushed" = "true" ]; then
               echo "Done! Pushed **${ahead}** commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`) using \`${OPENCODE_MODEL}\`."
             elif [ "$AI_OUTCOME" = "success" ] && [ "$ahead" -eq 0 ]; then
               echo "Finished running \`${OPENCODE_MODEL}\` on \`${HEAD_REF}\` — no file changes were needed."
+            elif [ "$stop_reason" = "usage_limit" ]; then
+              echo "### Continuation Handoff (OpenCode Usage Limit Reached)"
+              echo ""
+              echo "OpenCode hit its usage limit and paused cleanly. Pushed **${ahead}** partial commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`)."
+            elif [ "$stop_reason" = "timeout" ]; then
+              echo "### Continuation Handoff (Time Budget Reached)"
+              echo ""
+              echo "OpenCode reached its time budget. Pushed **${ahead}** partial commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`)."
             elif [ "$pushed" = "true" ]; then
               echo "OpenCode finished with status \`${AI_OUTCOME}\`, and pushed **${ahead}** partial commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`)."
             else
@@ -550,6 +573,27 @@ jobs:
             echo ""
             if [ -f /tmp/dn-bot-pr-summary.md ]; then
               cat /tmp/dn-bot-pr-summary.md
+              echo ""
+            fi
+            if [ -n "$stop_reason" ] || [ "$AI_OUTCOME" != "success" ]; then
+              echo "#### What To Do Next"
+              echo "1. Continue from HEAD \`${head_short}\` on \`${HEAD_REF}\` — do **not** redo work already committed."
+              if [ -n "$orig_instruction" ]; then
+                echo "2. Remaining task: ${orig_instruction}"
+              fi
+              if [ -n "$diff_stat" ]; then
+                echo ""
+                echo "#### Files Modified In This Pass"
+                echo '```text'
+                echo "$diff_stat"
+                echo '```'
+              fi
+              echo ""
+              echo "#### Resume Command"
+              echo "Comment on this PR once quota resets (or with \`model=...\`) to pick up right where it stopped:"
+              echo '```text'
+              echo "/opencode dart=true timeout=45 continue"
+              echo '```'
               echo ""
             fi
             echo "---"

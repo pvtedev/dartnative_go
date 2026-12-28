@@ -154,25 +154,39 @@ cmd_run_direct() {
     trap 'if [ -n "${snap_pid:-}" ]; then kill "$snap_pid" 2>/dev/null || true; fi' EXIT
   fi
 
+  rm -f /tmp/opencode_stop_reason /tmp/opencode_direct.log
   local rc=1
+  local all_rate_limited="true"
   for m in "${models[@]}"; do
     echo ""
     echo ">>> Running OpenCode 2 directly in terminal (model: ${m}, timeout: ${max_runtime}s) <<<"
+    : > /tmp/opencode_direct.log
     set +e
     timeout --signal=TERM --kill-after=30 "$max_runtime" \
-      opencode run --model "$m" "$prompt_text"
-    rc=$?
+      opencode run --model "$m" "$prompt_text" 2>&1 | tee /tmp/opencode_direct.log
+    rc=${PIPESTATUS[0]}
     set -e
 
     if [ "$rc" -eq 0 ]; then
+      all_rate_limited="false"
       break
     elif [ "$rc" -eq 124 ]; then
+      all_rate_limited="false"
+      echo "timeout" > /tmp/opencode_stop_reason
       echo "::warning::OpenCode timed out after ${max_runtime}s on model ${m}."
       break
     else
+      if ! grep -qiE "free usage limit reached|usage limit|rate.?limit|quota exceeded|too many requests" /tmp/opencode_direct.log; then
+        all_rate_limited="false"
+      fi
       echo "::warning::OpenCode exited with code ${rc} on model ${m}; trying next fallback if available."
     fi
   done
+
+  if [ "$rc" -ne 0 ] && [ "$all_rate_limited" = "true" ]; then
+    echo "usage_limit" > /tmp/opencode_stop_reason
+    echo "::warning::All OpenCode models hit usage/rate limits; recorded usage_limit for PR continuation handoff."
+  fi
 
   if [ -n "$snap_pid" ]; then
     kill "$snap_pid" 2>/dev/null || true
