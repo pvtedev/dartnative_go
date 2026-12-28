@@ -9584,6 +9584,22 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                   initValue,
                 );
               }
+              if (node.type != null && initValue is InterpretedInstance) {
+                try {
+                  final declared = _resolveTypeAnnotationWithEnvironment(
+                    node.type!,
+                    environment,
+                    preserveTypeArguments: true,
+                  );
+                  initValue = ResolvedBinding.implicitCallTearOff(
+                    environment,
+                    declared,
+                    initValue,
+                  );
+                } catch (_) {
+                  // Leave the value as-is if the annotation is unresolvable.
+                }
+              }
               if (node.isConst && !_constLocalCache.containsKey(variable)) {
                 if (initValue != null &&
                     _isPureConstExpression(
@@ -17210,6 +17226,18 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     SFormalParameter param,
     Environment env,
   ) {
+    if (param is SRegularFormalParameter && param.functionTypedSuffix != null) {
+      return functionTypedFormalParameterRuntimeType(
+            param,
+            env,
+            (node, e) => _resolveTypeAnnotationWithEnvironment(
+              node,
+              e,
+              preserveTypeArguments: true,
+            ),
+          ) ??
+          const NamedRuntimeType('dynamic');
+    }
     final STypeAnnotation? typeNode = param.type;
     if (typeNode == null) {
       return const NamedRuntimeType('dynamic');

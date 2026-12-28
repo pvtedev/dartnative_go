@@ -5257,6 +5257,101 @@ Iterable<Object?>? forInIterableOf(Object? value, InterpreterVisitor visitor) {
   return null;
 }
 
+/// Resolves the structural function type of a legacy function-typed formal
+/// parameter such as `void f(int)` or generic `T f<T>(T)`, whose node carries
+/// its `(...)` suffix separately from the return type in `param.type`.
+///
+/// Returns null when [param] is not function-typed. Nested function-typed
+/// parameters resolve recursively. Unresolvable annotations fall back to
+/// `dynamic`, matching the other dynamic resolvers.
+RuntimeType? functionTypedFormalParameterRuntimeType(
+  SFormalParameter param,
+  Environment env,
+  RuntimeType Function(SAstNode node, Environment env) resolve,
+) {
+  final suffix = param.functionTypedSuffix;
+  if (suffix == null) return null;
+
+  RuntimeType safeResolve(SAstNode? node, Environment e) {
+    if (node == null) return const NamedRuntimeType('dynamic');
+    try {
+      return resolve(node, e);
+    } catch (_) {
+      return const NamedRuntimeType('dynamic');
+    }
+  }
+
+  final tps = suffix.typeParameters?.typeParameters ?? const <STypeParameter>[];
+  final fnEnv = tps.isEmpty ? env : Environment(enclosing: env);
+  final tpNames = <String>[];
+  final tpBounds = <RuntimeType?>[];
+  if (tps.isNotEmpty) {
+    // Placeholders first so mutually recursive / F-bounded bounds resolve.
+    for (final tp in tps) {
+      final n = tp.name?.name ?? '';
+      tpNames.add(n);
+      if (n.isNotEmpty) fnEnv.define(n, TypeParameter(n));
+    }
+    for (final tp in tps) {
+      final n = tp.name?.name ?? '';
+      if (n.isEmpty) continue;
+      RuntimeType? bound;
+      if (tp.bound != null) {
+        try {
+          bound = resolve(tp.bound!, fnEnv);
+        } catch (_) {
+          bound = null;
+        }
+      }
+      fnEnv.define(n, TypeParameter(n, bound: bound));
+    }
+    for (final tp in tps) {
+      final n = tp.name?.name ?? '';
+      final binding = n.isEmpty ? null : fnEnv.readBinding(n);
+      tpBounds.add(binding is TypeParameter ? binding.bound : null);
+    }
+  }
+
+  final returnType = safeResolve(param.type, fnEnv);
+  final positional = <RuntimeType>[];
+  final optionalPositional = <RuntimeType>[];
+  final named = <String, RuntimeType>{};
+  final requiredNamed = <String>{};
+  for (final p in suffix.formalParameters.parameters) {
+    final nested = functionTypedFormalParameterRuntimeType(p, fnEnv, resolve);
+    final paramType = nested ?? safeResolve(p.type, fnEnv);
+    if (p.isNamed) {
+      final name = p.name?.name ?? '';
+      named[name] = paramType;
+      if (p.isRequired) requiredNamed.add(name);
+    } else if (p.isOptional) {
+      optionalPositional.add(paramType);
+    } else {
+      positional.add(paramType);
+    }
+  }
+
+  final fn = normalizeRuntimeType(
+    FunctionRuntimeType(
+      returnType: returnType,
+      positionalParameterTypes: positional,
+      optionalPositionalParameterTypes: optionalPositional,
+      namedParameterTypes: named,
+      requiredNamedParameters: requiredNamed,
+      typeParameterNames: tpNames,
+      typeParameterBounds: tpBounds,
+      typeParameterCount: tpNames.length,
+    ),
+  );
+  if (!suffix.isNullable) return fn;
+  if (fn is NullableRuntimeType) return fn;
+  final n = fn.name;
+  if (n == 'dynamic' || n == 'void' || n == 'Null' || n.endsWith('?')) {
+    return fn;
+  }
+  return normalizeRuntimeType(NullableRuntimeType(fn));
+}
+
 /// Runtime representation of a function typedef declaration
 /// (`typedef F<T> = R Function(...);` or desugared legacy `typedef R F<T>(...);`).
 ///
@@ -5361,9 +5456,14 @@ class FunctionTypedefType implements RuntimeType {
     for (final param
         in functionType.parameters?.parameters ?? const <SFormalParameter>[]) {
       final paramType =
-          param is SRegularFormalParameter && param.functionTypedSuffix != null
-          ? const NamedRuntimeType('dynamic')
-          : safeResolve(param.type);
+          (param is SRegularFormalParameter
+              ? functionTypedFormalParameterRuntimeType(
+                  param,
+                  env,
+                  (node, e) => resolver(node, e),
+                )
+              : null) ??
+          safeResolve(param.type);
       if (param.isNamed) {
         final name = param.name?.name ?? '';
         named[name] = paramType;

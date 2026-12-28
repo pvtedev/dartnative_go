@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' as io;
 import 'package:tom_d4rt_ast/runtime.dart';
 
 import 'call_stack.dart';
@@ -771,11 +772,20 @@ class InterpretedFunction implements Callable {
     Environment env,
   ) {
     // A function-typed parameter (`int cb(String)`) carries its RETURN type in
-    // `type`, so it has no single annotation to resolve here.
-    final STypeAnnotation? typeNode =
-        param is SRegularFormalParameter && param.functionTypedSuffix != null
-        ? null
-        : param.type;
+    // `type` and its signature in `functionTypedSuffix`.
+    if (param is SRegularFormalParameter && param.functionTypedSuffix != null) {
+      return functionTypedFormalParameterRuntimeType(
+            param,
+            env,
+            (node, e) => _resolveTypeAnnotationDynamic(
+              node,
+              e,
+              preserveTypeArguments: true,
+            ),
+          ) ??
+          const NamedRuntimeType('dynamic');
+    }
+    final STypeAnnotation? typeNode = param.type;
     if (typeNode == null) {
       return const NamedRuntimeType('dynamic');
     }
@@ -808,10 +818,40 @@ class InterpretedFunction implements Callable {
     String paramName,
     Object? value,
   ) {
-    // A function-typed parameter (`void f(int cb(String))`) is a structural
-    // shape, handled like the annotation check's own structural exits.
+    // A function-typed parameter (`void f(int cb(String))`) carries its
+    // signature in `functionTypedSuffix`; check it structurally, just as a
+    // `void Function(int)` annotation is checked.
     if (param is SRegularFormalParameter && param.functionTypedSuffix != null) {
-      return value;
+      final declared = functionTypedFormalParameterRuntimeType(
+        param,
+        env,
+        (node, e) => _resolveTypeAnnotationDynamic(
+          node,
+          e,
+          preserveTypeArguments: true,
+        ),
+      );
+      if (declared == null) return value;
+      if (value == null) {
+        if (declared is NullableRuntimeType ||
+            declared.name == 'dynamic' ||
+            declared.name == 'void' ||
+            declared.name == 'Object' ||
+            declared.name == 'Object?') {
+          return value;
+        }
+        throw D4rtTypeError(
+          "type 'Null' is not a subtype of type '${declared.name}' of '$paramName'",
+        );
+      }
+      final valueType = env.getRuntimeType(value);
+      if (valueType != null &&
+          valueType.isSubtypeOf(declared, value: value)) {
+        return value;
+      }
+      throw D4rtTypeError(
+        "type '${valueType?.name ?? value.runtimeType}' is not a subtype of type '${declared.name}' of '$paramName'",
+      );
     }
     return checkBindingType(env, param.type, value, describedAs: paramName);
   }
@@ -911,6 +951,7 @@ class InterpretedFunction implements Callable {
     STypeAnnotation? typeNode, {
     String? describedAs,
   }) {
+    io.stderr.writeln('DBG resolveBinding ${typeNode.runtimeType} described=$describedAs nullable=${typeNode?.isNullable}');
     // An unannotated binding admits anything.
     if (typeNode == null) return null;
     // DFIN5 (dguc8): a RECORD annotation is checked structurally. A record's
@@ -929,6 +970,26 @@ class InterpretedFunction implements Callable {
         typeNode.isNullable,
         describedAs == null ? '' : " of '$describedAs'",
         null,
+      );
+    }
+    // Structural function types: keep the permissive signature policy (the
+    // interpreter does not infer closure parameter/return types), but reject
+    // `null` for a non-nullable function type such as `T Function<T>()`.
+    if (typeNode is SGenericFunctionType) {
+      final RuntimeType declaredType;
+      try {
+        declaredType = _resolveTypeAnnotationDynamic(typeNode, env);
+      } catch (_) {
+        return null;
+      }
+      if (typeNode.isNullable) return null;
+      return ResolvedBinding._(
+        declaredType,
+        declaredType.name,
+        false,
+        describedAs == null ? '' : " of '$describedAs'",
+        null,
+        true,
       );
     }
     // Function annotations stay unchecked: the interpreter infers no context
@@ -1279,7 +1340,14 @@ class InterpretedFunction implements Callable {
     final params = _parameters?.parameters;
     Set<String>? covariantClassTypeParams;
     final self = boundThis;
-    if (self is InterpretedInstance && self.klass.typeParameterNames.isNotEmpty) {
+    // Covariant class-type-parameter widening models method members of a
+    // generic class. A local function or closure created while a bound method
+    // runs is not itself a member: its signature carries the receiver's
+    // instantiated type arguments (`C<int>().m1` is `void Function(int?)`).
+    final isClassMember = ownerType is InterpretedClass;
+    if (isClassMember &&
+        self is InterpretedInstance &&
+        self.klass.typeParameterNames.isNotEmpty) {
       covariantClassTypeParams = self.klass.typeParameterNames.toSet();
       if (typeParameterNames.isNotEmpty) {
         covariantClassTypeParams.removeAll(typeParameterNames);
@@ -1302,7 +1370,8 @@ class InterpretedFunction implements Callable {
     final covariantPositional = <int>{};
     final covariantNamed = <String>{};
     final methodName = _name;
-    if (self is InterpretedInstance &&
+    if (isClassMember &&
+        self is InterpretedInstance &&
         methodName != null &&
         methodName.isNotEmpty) {
       final visited = <InterpretedClass>{};
@@ -8666,12 +8735,17 @@ class ResolvedBinding {
     this._declaredName,
     this._isNullable,
     this._suffix,
-    this._appliedDeclared,
-  );
+    this._appliedDeclared, [
+    this._acceptAnyNonNull = false,
+  ]);
 
   final RuntimeType _declaredType;
   final String _declaredName;
   final bool _isNullable;
+  /// Structural function annotations are otherwise checked permissively (the
+  /// interpreter does not infer closure parameter/return types), but a
+  /// non-nullable one must still reject `null`.
+  final bool _acceptAnyNonNull;
 
   /// SCD92: the declared type with its written type arguments, when they are
   /// checkable. Null means the annotation is raw, or carries only arguments the
@@ -8716,6 +8790,52 @@ class ResolvedBinding {
   static bool declaresDouble(STypeAnnotation? type) =>
       type is SNamedType && type.name?.name == 'double';
 
+  /// Implicit `.call` tear-off for an instance [value] bound to a function
+  /// context of type [declaredType]. Returns [value] unchanged when no tear-off
+  /// applies or when the torn-off signature does not satisfy a specific
+  /// function type.
+  static Object? implicitCallTearOff(
+    Environment env,
+    RuntimeType declaredType,
+    Object? value,
+  ) {
+    if (value is! InterpretedInstance) return value;
+    RuntimeType target = declaredType;
+    while (target is NullableRuntimeType) {
+      target = target.inner;
+    }
+    final bool isFunctionTarget =
+        target is FunctionRuntimeType ||
+        target is FunctionTypedefType ||
+        (target is BridgedClass && target.nativeType == Function);
+    if (!isFunctionTarget) return value;
+    final callMethod = value.klass.findInstanceMethod('call');
+    if (callMethod == null || callMethod.isAbstract) return value;
+    final tornOff = callMethod.bind(value);
+    // `Function` accepts any callable; a concrete function type requires the
+    // torn-off signature to be a subtype of it.
+    if (target is FunctionTypedefType) {
+      try {
+        target = target.resolveWithArgs(
+          const [],
+          resolver: (n, e) => n == null
+              ? const NamedRuntimeType('dynamic')
+              : InterpretedFunction._resolveTypeAnnotationDynamic(
+                  n,
+                  e,
+                  preserveTypeArguments: true,
+                ),
+        );
+      } catch (_) {
+        return tornOff;
+      }
+    }
+    final tornType = env.getRuntimeType(tornOff);
+    if (tornType == null) return tornOff;
+    if (tornType.isSubtypeOf(target, value: tornOff)) return tornOff;
+    return value;
+  }
+
   /// The value to bind — [value] unchanged, or its `double` widening — or
   /// throws [D4rtTypeError] when [value] cannot inhabit the declared type.
   Object? bind(Environment env, Object? value) {
@@ -8730,6 +8850,17 @@ class ResolvedBinding {
       throw D4rtTypeError(
         "type 'Null' is not a subtype of type '$_displayName'$_suffix",
       );
+    }
+
+    if (_acceptAnyNonNull) return value;
+
+    // Implicit `.call` tear-off: an instance with a concrete `call` method is
+    // a function in a function-typed context. This must run before the
+    // `Function` fast path below, because assigning `C1()` to a `Function`
+    // variable tears off `call` (whereas `C1() is Function` remains false).
+    if (value is InterpretedInstance) {
+      final tornOff = implicitCallTearOff(env, _declaredType, value);
+      if (!identical(tornOff, value)) return tornOff;
     }
 
     // Above the hierarchy the subtype check can express: every non-null value
@@ -8806,33 +8937,9 @@ class ResolvedBinding {
     // Implicit `.call` tear-off: in Dart, an instance with a concrete `call`
     // method (never a getter or field) implicitly tears off `.call` in a
     // function-typed context (parameters, setters, constructors).
-    if (value is InterpretedInstance &&
-        (_declaredType is FunctionRuntimeType ||
-            _declaredType is FunctionTypedefType ||
-            (_declaredType is BridgedClass &&
-                (_declaredType as BridgedClass).nativeType == Function))) {
-      final callMethod = value.klass.findInstanceMethod('call');
-      if (callMethod != null && !callMethod.isAbstract) {
-        final tornOff = callMethod.bind(value);
-        final tornType = env.getRuntimeType(tornOff);
-        if (tornType != null) {
-          final target = _declaredType is FunctionTypedefType
-              ? (_declaredType as FunctionTypedefType).resolveWithArgs(
-                  const [],
-                  resolver: (n, e) => n == null
-                      ? const NamedRuntimeType('dynamic')
-                      : InterpretedFunction._resolveTypeAnnotationDynamic(
-                          n,
-                          e,
-                          preserveTypeArguments: true,
-                        ),
-                )
-              : _declaredType;
-          if (tornType.isSubtypeOf(target, value: tornOff)) {
-            return tornOff;
-          }
-        }
-      }
+    if (value is InterpretedInstance) {
+      final tornOff = implicitCallTearOff(env, _declaredType, value);
+      if (!identical(tornOff, value)) return tornOff;
     }
 
     // SCD119: the value may be a NATIVE PROXY standing in for an interpreted

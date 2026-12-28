@@ -268,7 +268,9 @@ class AstFastCompiler {
       bool nullable = true;
       bool isDouble = false;
       if (p is SRegularFormalParameter && p.functionTypedSuffix != null) {
-        typeName = null;
+        // Function-typed parameters need the interpreter's structural
+        // argument check; the compiled fast path only checks named types.
+        return null;
       } else {
         final t = p.type;
         if (t == null) {

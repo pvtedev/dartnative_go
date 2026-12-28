@@ -47,7 +47,11 @@ bool _isWildcardTypeName(String n) => isTopTypeName(n);
 bool _runtimeTypeCompatible(RuntimeType sub, RuntimeType sup) {
   if (sub.name == 'Never') return true;
   if (_isWildcardTypeName(sup.name)) return true;
-  if (_isWildcardTypeName(sub.name)) return sub.name == 'dynamic';
+  // A top type on the left is not a subtype of a concrete type on the right.
+  // `dynamic` in particular is only a top type in subtyping (implicit
+  // downcasts are not part of `is`), so `dynamic Function() is int Function()`
+  // is false just like `Object? Function() is int Function()`.
+  if (_isWildcardTypeName(sub.name)) return false;
   // ghissues23: a field written `T?` admits `Null` and what `T` admits; a
   // nullable type is a subtype of a non-nullable one only through a top type.
   if (sup is NullableRuntimeType) {
