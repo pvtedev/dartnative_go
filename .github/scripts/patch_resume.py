@@ -145,6 +145,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     }
     meta_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
+    if getattr(args, "github_output", None):
+        gh_out = Path(args.github_output)
+        with gh_out.open("a", encoding="utf-8") as fh:
+            fh.write(f"has_patch={'true' if has_patch else 'false'}\n")
+            fh.write(f"patch_bytes={len(patch_bytes)}\n")
+
     print(
         f"Exported patch bundle: has_patch={has_patch} format={meta['patch_format']} "
         f"bytes={len(patch_bytes)} verify_passed={meta['verify_passed']}"
@@ -262,6 +268,7 @@ def main(argv: list[str]) -> int:
     p_exp.add_argument("--dn-current", default="")
     p_exp.add_argument("--dn-latest", default="")
     p_exp.add_argument("--verify-passed", action="store_true")
+    p_exp.add_argument("--github-output", default=None)
 
     p_app = sub.add_parser("apply", help="Apply a saved .patch bundle into the working tree")
     p_app.add_argument("--in-dir", required=True)

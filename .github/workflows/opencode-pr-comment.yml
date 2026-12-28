@@ -128,9 +128,10 @@ jobs:
           need_dart = opts["dart"]
           if need_dart == "auto":
               need_dart = "true" if touches_conformance else "false"
+          mentions_dn = bool(re.search(r"\b(dartnative|dn|dngo|bridge|bridges|plugin|plugins)\b", rest, flags=re.IGNORECASE))
           need_dn = opts["dn"]
           if need_dn == "auto":
-              need_dn = "true" if (touches_dn and not touches_conformance) else "false"
+              need_dn = "true" if (mentions_dn or (touches_dn and not touches_conformance)) else "false"
 
           timeout_min = int(opts["timeout"]) if opts["timeout"].isdigit() else 30
           timeout_min = max(10, min(55, timeout_min))
