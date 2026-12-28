@@ -1,6 +1,7 @@
 import 'dart:collection';
 
 import 'package:tom_d4rt_ast/runtime.dart';
+
 import 'bridge/bridged_types.dart' as bridge;
 import 'declaration_registry.dart';
 import 'frozen_name_map.dart';
@@ -1839,8 +1840,8 @@ class InterpretedClass implements Callable, RuntimeType {
     if (other is AppliedRuntimeType) {
       final base = other.baseType;
       if (base is InterpretedClass) {
-        final selfArgs = value is InterpretedInstance &&
-                value.klass.isSameClassAs(this)
+        final selfArgs =
+            value is InterpretedInstance && value.klass.isSameClassAs(this)
             ? value.typeArguments
             : null;
         final resolvedArgs = isSameClassAs(base)
@@ -2731,11 +2732,7 @@ class InterpretedInstance implements RuntimeValue {
   /// Validates that an existing field value still satisfies the field's
   /// declared type after a hot reload changed the field's type (e.g.
   /// `existing_field_changes_type_no_initializer`).
-  void _checkReloadedFieldType(
-    InterpretedClass k,
-    String name,
-    Object? value,
-  ) {
+  void _checkReloadedFieldType(InterpretedClass k, String name, Object? value) {
     final found = _findInstanceFieldDeclaration(k, name);
     if (found == null) return;
     final typeAnnotation = found.fieldDecl.fields?.type;
@@ -3788,7 +3785,7 @@ class InterpretedInstance implements RuntimeValue {
     if (args != null && args.isNotEmpty) {
       return normalizeRuntimeType(AppliedRuntimeType(klass, args));
     }
-    return normalizeRuntimeType(klass);
+    return klass;
   }
 
   /// Recursion guard for the `==` and `hashCode` overrides below. Keyed by
@@ -5387,8 +5384,8 @@ class FunctionTypedefType implements RuntimeType {
     required RuntimeType Function(SAstNode?, Environment) resolver,
   }) {
     final innerTps = functionType.typeParameters?.typeParameters;
-    final env = (typeParameterNames.isEmpty &&
-            (innerTps == null || innerTps.isEmpty))
+    final env =
+        (typeParameterNames.isEmpty && (innerTps == null || innerTps.isEmpty))
         ? declaringEnvironment
         : Environment(enclosing: declaringEnvironment);
     RuntimeType safeResolve(SAstNode? node) {

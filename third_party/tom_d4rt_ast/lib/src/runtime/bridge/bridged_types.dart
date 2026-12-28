@@ -501,10 +501,11 @@ class BridgedClass implements RuntimeType {
     return false;
   }
 
-  /// Must agree with [operator ==], and therefore with [nativeType] and [name],
-  /// or a value that compares equal still lands in a different bucket.
+  /// Must agree with [operator ==], and therefore with [nativeType] (including
+  /// when compared against a Dart [Type] literal), or a value that compares
+  /// equal still lands in a different bucket.
   @override
-  int get hashCode => Object.hash(nativeType, name);
+  int get hashCode => nativeType.hashCode;
 
   @override
   String toString() => name;

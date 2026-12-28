@@ -2893,6 +2893,10 @@ class Environment {
   // Placeholder helper to get RuntimeType - needs actual implementation
   RuntimeType? getRuntimeType(Object? value) {
     if (value is InterpretedInstance) {
+      final args = value.typeArguments;
+      if (args == null || args.isEmpty) {
+        return value.klass;
+      }
       return normalizeRuntimeType(
         resolveTypeParameterPlaceholders(value.valueType),
       );
@@ -2903,17 +2907,17 @@ class Environment {
           AppliedRuntimeType(value.bridgedClass, value.typeArguments),
         );
       }
-      return normalizeRuntimeType(value.bridgedClass);
+      return value.bridgedClass;
     }
     // G-DOV2-7 FIX: Handle InterpretedEnumValue - return its parent enum as the type
     if (value is InterpretedEnumValue) {
-      return normalizeRuntimeType(value.parentEnum);
+      return value.parentEnum;
     }
     // Bucket #4 fix: Handle BridgedEnumValue so extension lookups against the
     // enum's parent BridgedEnum can succeed (e.g. WidgetStateOperators on a
     // WidgetState value).
     if (value is BridgedEnumValue) {
-      return normalizeRuntimeType(value.enumType);
+      return value.enumType;
     }
     // SCC46: the same for a value that reaches us UNWRAPPED — a native `Enum`
     // straight off a bridge return or a call argument. Without this branch it

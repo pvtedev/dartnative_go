@@ -134,10 +134,7 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
                   : bound.name!.name!;
               _defineNamedTypedefAlias(aliasName, boundTarget);
             } else {
-              environment.define(
-                aliasName,
-                const NamedRuntimeType('dynamic'),
-              );
+              environment.define(aliasName, const NamedRuntimeType('dynamic'));
             }
             return;
           }
@@ -158,7 +155,9 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
       aliasName,
       GlobalGetter(() {
         if (resolving) {
-          throw RuntimeD4rtException("Cyclic typedef declaration '$aliasName'.");
+          throw RuntimeD4rtException(
+            "Cyclic typedef declaration '$aliasName'.",
+          );
         }
         resolving = true;
         try {

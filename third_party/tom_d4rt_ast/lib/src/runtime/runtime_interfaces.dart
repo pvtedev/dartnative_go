@@ -338,9 +338,7 @@ RuntimeType normalizeRuntimeType(RuntimeType type) {
   }
   if (type is AppliedRuntimeType) {
     final base = normalizeRuntimeType(type.baseType);
-    final args = [
-      for (final a in type.typeArguments) normalizeRuntimeType(a),
-    ];
+    final args = [for (final a in type.typeArguments) normalizeRuntimeType(a)];
     // For interpreted classes, `C<dynamic>` denotes the raw class type just
     // like `C` does (and `C().runtimeType` reports the bare class).
     if (base is! BridgedClass &&
@@ -616,9 +614,7 @@ RuntimeType _renameRuntimeTypeParameters(
     );
   }
   if (type is FutureOrRuntimeType) {
-    return FutureOrRuntimeType(
-      _renameRuntimeTypeParameters(type.inner, map),
-    );
+    return FutureOrRuntimeType(_renameRuntimeTypeParameters(type.inner, map));
   }
   if (type is RecordRuntimeType) {
     return RecordRuntimeType(
@@ -655,9 +651,7 @@ RuntimeType _renameRuntimeTypeParameters(
       typeParameterNames: type.typeParameterNames,
       typeParameterBounds: [
         for (final bound in type.typeParameterBounds)
-          bound == null
-              ? null
-              : _renameRuntimeTypeParameters(bound, innerMap),
+          bound == null ? null : _renameRuntimeTypeParameters(bound, innerMap),
       ],
       typeParameterCount: type._legacyTypeParameterCount,
       isUntyped: type._isUntyped,
@@ -709,9 +703,8 @@ class FunctionRuntimeType implements RuntimeType {
       ? typeParameterNames.length
       : _legacyTypeParameterCount;
 
-  String _typeParameterNameAt(int index) => index < typeParameterNames.length
-      ? typeParameterNames[index]
-      : 'T$index';
+  String _typeParameterNameAt(int index) =>
+      index < typeParameterNames.length ? typeParameterNames[index] : 'T$index';
 
   RuntimeType? _typeParameterBoundAt(int index) =>
       index < typeParameterBounds.length ? typeParameterBounds[index] : null;
@@ -843,12 +836,9 @@ class FunctionRuntimeType implements RuntimeType {
   bool operator ==(Object other) =>
       identical(this, other) ||
       (other is FunctionRuntimeType &&
-          _equalsWith(
-            other,
-            const <String, int>{},
-            const <String, int>{},
-            [0],
-          ));
+          _equalsWith(other, const <String, int>{}, const <String, int>{}, [
+            0,
+          ]));
 
   @override
   int get hashCode {

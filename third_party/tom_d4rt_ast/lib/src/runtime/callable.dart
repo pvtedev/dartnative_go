@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:tom_d4rt_ast/runtime.dart';
 
 import 'call_stack.dart';
@@ -518,12 +519,11 @@ class InterpretedFunction implements Callable {
     SAstNode typeNode,
     Environment env, {
     bool preserveTypeArguments = false,
-  }) =>
-      _resolveTypeAnnotationDynamic(
-        typeNode,
-        env,
-        preserveTypeArguments: preserveTypeArguments,
-      );
+  }) => _resolveTypeAnnotationDynamic(
+    typeNode,
+    env,
+    preserveTypeArguments: preserveTypeArguments,
+  );
 
   /// Wraps [resolved] in a [NullableRuntimeType] when [typeNode] was
   /// written with `?` — the mirror of the visitor resolver's helper.
@@ -539,7 +539,10 @@ class InterpretedFunction implements Callable {
     }
     if (resolved is NullableRuntimeType) return normalizeRuntimeType(resolved);
     final name = resolved.name;
-    if (name == 'dynamic' || name == 'void' || name == 'Null' || name.endsWith('?')) {
+    if (name == 'dynamic' ||
+        name == 'void' ||
+        name == 'Null' ||
+        name.endsWith('?')) {
       return normalizeRuntimeType(resolved);
     }
     return normalizeRuntimeType(NullableRuntimeType(resolved));
@@ -840,9 +843,7 @@ class InterpretedFunction implements Callable {
       if (type.positionalFieldTypes.any(_runtimeTypeMentionsTypeParameter)) {
         return true;
       }
-      return type.namedFieldTypes.values.any(
-        _runtimeTypeMentionsTypeParameter,
-      );
+      return type.namedFieldTypes.values.any(_runtimeTypeMentionsTypeParameter);
     }
     return false;
   }
@@ -872,11 +873,8 @@ class InterpretedFunction implements Callable {
       final declared = functionTypedFormalParameterRuntimeType(
         param,
         env,
-        (node, e) => _resolveTypeAnnotationDynamic(
-          node,
-          e,
-          preserveTypeArguments: true,
-        ),
+        (node, e) =>
+            _resolveTypeAnnotationDynamic(node, e, preserveTypeArguments: true),
       );
       if (declared == null) return value;
       if (value == null) {
@@ -896,8 +894,7 @@ class InterpretedFunction implements Callable {
       // checked reliably; keep the permissive legacy behaviour there.
       if (_runtimeTypeMentionsTypeParameter(declared)) return value;
       final valueType = env.getRuntimeType(value);
-      if (valueType == null ||
-          valueType.isSubtypeOf(declared, value: value)) {
+      if (valueType == null || valueType.isSubtypeOf(declared, value: value)) {
         return value;
       }
       throw D4rtTypeError(
@@ -1232,6 +1229,7 @@ class InterpretedFunction implements Callable {
   /// than an early exit.
   static bool _isUncheckableTypeName(String name) =>
       name == 'dynamic' || name == 'void';
+
   /// Whether a type-parameter bound is simple enough to enforce in a
   /// parameter binding check. Applied/structural recursive bounds like
   /// `U extends B<U?>` are left permissive.
@@ -1246,7 +1244,6 @@ class InterpretedFunction implements Callable {
         bound is BridgedEnum;
   }
 
-
   // DFUB5: cached structural function type for this function.
   FunctionRuntimeType? _cachedCallableRuntimeType;
 
@@ -1259,7 +1256,8 @@ class InterpretedFunction implements Callable {
   ) {
     if (typeNode == null || names.isEmpty) return false;
     if (typeNode is SNamedType) {
-      if (typeNode.importPrefix == null && names.contains(typeNode.name?.name)) {
+      if (typeNode.importPrefix == null &&
+          names.contains(typeNode.name?.name)) {
         return true;
       }
       final args = typeNode.typeArguments?.arguments;
@@ -1504,7 +1502,8 @@ class InterpretedFunction implements Callable {
           }
           var posIdx = 0;
           for (final mp in mParams) {
-            final isCov = mp.isCovariant ||
+            final isCov =
+                mp.isCovariant ||
                 (klassTps != null && _mentionsAnyTypeParam(mp.type, klassTps));
             if (mp.isNamed) {
               if (isCov && mp.name?.name != null) {
@@ -1524,6 +1523,7 @@ class InterpretedFunction implements Callable {
           collectCovariant(iface);
         }
       }
+
       collectCovariant(self.klass);
     }
     if (params != null) {
@@ -2406,12 +2406,11 @@ class InterpretedFunction implements Callable {
                         ..addAll(superPositionalArgs));
                 final mergedNamed = superNamedForwards == null
                     ? superNamedArgs
-                    : (Map<String, Object?>.from(superNamedArgs)
-                        ..addEntries(
-                          superNamedForwards.entries.where(
-                            (e) => !superNamedArgs.containsKey(e.key),
-                          ),
-                        ));
+                    : (Map<String, Object?>.from(superNamedArgs)..addEntries(
+                        superNamedForwards.entries.where(
+                          (e) => !superNamedArgs.containsKey(e.key),
+                        ),
+                      ));
                 // Call Dart super constructor (existing logic)
                 final superCallResult = superConstructor
                     .bind(thisValue)
@@ -3450,7 +3449,8 @@ class InterpretedFunction implements Callable {
         if (ownerType is InterpretedClass &&
             factoryTypeArgs != null &&
             factoryTypeArgs.isNotEmpty) {
-          final ownerParams = (ownerType as InterpretedClass).typeParameterNames;
+          final ownerParams =
+              (ownerType as InterpretedClass).typeParameterNames;
           for (
             var i = 0;
             i < ownerParams.length && i < factoryTypeArgs.length;
@@ -4383,8 +4383,7 @@ class InterpretedFunction implements Callable {
             // Do NOT restore the environment here, we will need it for the condition
             // visitor.environment = currentState.environment;
             // After the updaters (or if there are no updaters), we go to the condition
-            cameFromBody =
-                false; // Do NOT consider we came from the body for the condition
+            cameFromBody = false; // Do NOT consider we came from the body for the condition
           }
 
           // Condition (if initialized and not suspended during init/updater)\
@@ -5313,9 +5312,8 @@ class InterpretedFunction implements Callable {
     final budget = asyncSliceBudgetMicros;
     final nowMicros = _asyncSliceClock.elapsedMicroseconds;
     if (budget <= 0 || nowMicros - _asyncSliceTurnStartMicros < budget) {
-      Future.microtask(
-        () => _runStateMachine(visitor, state),
-      ).catchError(onUncaught);
+      Future.microtask(() => _runStateMachine(visitor, state))
+          .catchError(onUncaught);
       return;
     }
 
@@ -8862,6 +8860,7 @@ class ResolvedBinding {
   final RuntimeType _declaredType;
   final String _declaredName;
   final bool _isNullable;
+
   /// Structural function annotations are otherwise checked permissively (the
   /// interpreter does not infer closure parameter/return types), but a
   /// non-nullable one must still reject `null`.
@@ -9192,9 +9191,8 @@ class ResolvedBinding {
       final behind = <Object?>[
         for (final element in elements) _interpretedBehind(element) ?? element,
       ];
-      final substituted = Iterable<int>.generate(
-        elements.length,
-      ).any((i) => !identical(behind[i], elements[i]));
+      final substituted = Iterable<int>.generate(elements.length)
+          .any((i) => !identical(behind[i], elements[i]));
 
       if (substituted) {
         final Object substitute = value is Set ? behind.toSet() : behind;
@@ -9300,13 +9298,12 @@ class ResolvedBinding {
 }
 
 // Represents a function implemented natively in the interpreter host (Dart)
-typedef NativeFunctionImpl =
-    Object? Function(
-      InterpreterVisitor visitor,
-      List<Object?> arguments,
-      Map<String, Object?> namedArguments,
-      List<RuntimeType>? typeArguments,
-    );
+typedef NativeFunctionImpl = Object? Function(
+  InterpreterVisitor visitor,
+  List<Object?> arguments,
+  Map<String, Object?> namedArguments,
+  List<RuntimeType>? typeArguments,
+);
 
 class NativeFunction implements Callable, RuntimeType {
   final NativeFunctionImpl _function;
