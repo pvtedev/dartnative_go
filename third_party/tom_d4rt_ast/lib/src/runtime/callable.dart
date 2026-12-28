@@ -482,6 +482,7 @@ class InterpretedFunction implements Callable {
           bound = _resolveTypeAnnotationDynamic(
             boundNode,
             boundEnv,
+            preserveTypeArguments: true,
           );
           if (boundNode is SNamedType &&
               boundNode.isNullable &&
@@ -570,7 +571,10 @@ class InterpretedFunction implements Callable {
                 preserveTypeArguments: true,
               )
             : const NamedRuntimeType('dynamic');
-        return normalizeRuntimeType(FutureOrRuntimeType(inner));
+        return _wrapNullableType(
+          typeNode,
+          normalizeRuntimeType(FutureOrRuntimeType(inner)),
+        );
       }
 
       // PR #8: `p.Name` is looked up through its prefix; the bare name would
@@ -1254,6 +1258,10 @@ class InterpretedFunction implements Callable {
       final inner = _substituteTypeParams(type.inner, subst);
       return identical(inner, type.inner) ? type : NullableRuntimeType(inner);
     }
+    if (type is FutureOrRuntimeType) {
+      final inner = _substituteTypeParams(type.inner, subst);
+      return identical(inner, type.inner) ? type : FutureOrRuntimeType(inner);
+    }
     if (type is AppliedRuntimeType) {
       final base = _substituteTypeParams(type.baseType, subst);
       final args = [
@@ -1343,6 +1351,15 @@ class InterpretedFunction implements Callable {
               }
             } else if (t is NullableRuntimeType) {
               collectParams(t.inner);
+            } else if (t is FutureOrRuntimeType) {
+              collectParams(t.inner);
+            } else if (t is RecordRuntimeType) {
+              for (final f in t.positionalFieldTypes) {
+                collectParams(f);
+              }
+              for (final f in t.namedFieldTypes.values) {
+                collectParams(f);
+              }
             } else if (t is AppliedRuntimeType) {
               collectParams(t.baseType);
               for (final a in t.typeArguments) {

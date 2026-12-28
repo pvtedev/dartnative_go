@@ -341,6 +341,13 @@ RuntimeType normalizeRuntimeType(RuntimeType type) {
     final args = [
       for (final a in type.typeArguments) normalizeRuntimeType(a),
     ];
+    // For interpreted classes, `C<dynamic>` denotes the raw class type just
+    // like `C` does (and `C().runtimeType` reports the bare class).
+    if (base is! BridgedClass &&
+        args.isNotEmpty &&
+        args.every((a) => a.name == 'dynamic')) {
+      return base;
+    }
     return AppliedRuntimeType(base, args);
   }
   if (type is RecordRuntimeType) {

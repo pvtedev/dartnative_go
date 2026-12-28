@@ -444,7 +444,7 @@ class InterpretedClass implements Callable, RuntimeType {
 
           if (Logger.isDebug) {
             Logger.debug(
-              "[InterpretedClass._extractTypeParameterBounds] Successfully resolved bound for '$paramName' to: ${bound.name}",
+              "[InterpretedClass._extractTypeParameterBounds] Successfully resolved bound for '$paramName' to: ${bound?.name}",
             );
           }
         } catch (e) {

@@ -20,31 +20,16 @@ Future<String> runSnippet(String name, String source) async {
 }
 void main() {
   test('probe', () async {
-    for (final entry in {
-      'f1raw': r'''
+    print(await runSnippet('simple', r'''
 import 'dart:async';
-class Embed<T> {}
-Type extractFutureOrType<T>() => Embed<FutureOr<T>>().runtimeType;
-main() { throw extractFutureOrType().toString(); }
-''',
-      'f1dyn': r'''
-import 'dart:async';
-class Embed<T> {}
-Type extractFutureOrType<T>() => Embed<FutureOr<T>>().runtimeType;
-main() { throw extractFutureOrType<dynamic>().toString(); }
-''',
-      'f2raw': r'''
-import 'dart:async';
-Type extractFutureOrType<T>() => FutureOr<T>;
-main() { throw extractFutureOrType().toString(); }
-''',
-      'f2dyn': r'''
-import 'dart:async';
-Type extractFutureOrType<T>() => FutureOr<T>;
-main() { throw extractFutureOrType<dynamic>().toString(); }
-''',
-    }.entries) {
-      print(await runSnippet(entry.key, entry.value));
-    }
+class SimpleBoundTests<T> {
+  T g1<S extends FutureOr<T>?>() => throw "Unused";
+  T g2<R extends Future<T>?>() => throw "Unused";
+}
+void main() {
+  final a = SimpleBoundTests<Null>();
+  throw 'g1=${a.g1.runtimeType} || g2=${a.g2.runtimeType}';
+}
+'''));
   });
 }

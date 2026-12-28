@@ -16322,16 +16322,12 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         // resolves to is.
         if (name != null) {
           try {
-            final resolved = environment.get(
-              typeNode.importPrefix == null
-                  ? name
-                  : '${typeNode.importPrefix!.name}.$name',
-            );
-            if (resolved is NullableRuntimeType) return true;
-            if (resolved is TypeParameter &&
-                resolved.bound is NullableRuntimeType) {
-              return true;
+            final resolved = _resolveTypeAnnotation(typeNode);
+            RuntimeType candidate = resolved;
+            if (candidate is TypeParameter) {
+              candidate = candidate.bound ?? const NamedRuntimeType('dynamic');
             }
+            if (valueHasRuntimeType(null, candidate)) return true;
           } catch (_) {
             // Unresolvable name: not nullable.
           }
