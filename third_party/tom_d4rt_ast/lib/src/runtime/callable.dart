@@ -1210,7 +1210,6 @@ class InterpretedFunction implements Callable {
       typeEnv = Environment(enclosing: _closure);
       for (final tpName in typeParameterNames) {
         var bound = typeParameterBounds[tpName];
-        print('DBG callableRT tp=$tpName bound=$bound closure=${identical(_closure, _detachedHome)} X=${_closure.readBinding('X')}');
         if (bound != null) {
           // Method type-parameter bounds may mention class type parameters
           // (e.g. `void f<Y extends X>()`); substitute the receiver's actual
@@ -1361,7 +1360,8 @@ class InterpretedFunction implements Callable {
     }
     final tpNames = List<String>.unmodifiable(typeParameterNames);
     final tpBounds = <RuntimeType?>[
-      for (final name in tpNames) typeParameterBounds[name],
+      for (final name in tpNames)
+        (typeEnv.readBinding(name) as TypeParameter?)?.bound,
     ];
     return _cachedCallableRuntimeType = FunctionRuntimeType(
       returnType: returnType,
