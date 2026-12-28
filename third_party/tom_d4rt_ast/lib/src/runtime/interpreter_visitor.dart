@@ -1788,6 +1788,15 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         return value.value;
       }
 
+      // A type parameter used as an expression is a reified `Type` value
+      // (e.g. `T` in `Type f<T>() => T`). When no explicit type argument was
+      // supplied the placeholder stands for its bound, or `dynamic` when
+      // unbounded.
+      if (value is TypeParameter) {
+        final bound = value.bound;
+        return bound ?? const NamedRuntimeType('dynamic');
+      }
+
       // note-6 (§10.4): keep the resolved-read return path free of any String
       // `==`/hash — the `name` comparison only runs when debug logging is on, so
       // a production read is just the slot index + LateVariable check above.
@@ -5780,7 +5789,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final typeArgsNode = node.typeArguments;
         if (typeArgsNode != null) {
           evaluatedTypeArguments = typeArgsNode.arguments
-              .map((typeNode) => _resolveTypeAnnotation(typeNode))
+              .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
               .toList();
         }
 
@@ -5933,7 +5945,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                 final typeArgsNode = node.typeArguments;
                 if (typeArgsNode != null) {
                   evaluatedTypeArguments = typeArgsNode.arguments
-                      .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                      .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                       .toList();
                 }
 
@@ -6192,7 +6207,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
 
@@ -6317,7 +6335,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                   final typeArgsNode = node.typeArguments;
                   if (typeArgsNode != null) {
                     evaluatedTypeArguments = typeArgsNode.arguments
-                        .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                        .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                         .toList();
                   }
                   return bound.call(
@@ -6362,7 +6383,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
             final typeArgsNode = node.typeArguments;
             if (typeArgsNode != null) {
               evaluatedTypeArguments = typeArgsNode.arguments
-                  .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                  .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                   .toList();
             }
             return (supertypeMatch.$1 as Callable).call(
@@ -6669,7 +6693,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final typeArgsNode = node.typeArguments;
         if (typeArgsNode != null) {
           evaluatedTypeArguments = typeArgsNode.arguments
-              .map((typeNode) => _resolveTypeAnnotation(typeNode))
+              .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
               .toList();
         }
         try {
@@ -6816,7 +6843,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
             final typeArgsNode = node.typeArguments;
             if (typeArgsNode != null) {
               evaluatedTypeArguments = typeArgsNode.arguments
-                  .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                  .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                   .toList();
             }
 
@@ -6939,7 +6969,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
 
@@ -6996,7 +7029,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final typeArgsNode = node.typeArguments;
         if (typeArgsNode != null) {
           evaluatedTypeArguments = typeArgsNode.arguments
-              .map((typeNode) => _resolveTypeAnnotation(typeNode))
+              .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
               .toList();
         }
 
@@ -7023,7 +7059,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final typeArgsNode = node.typeArguments;
         if (typeArgsNode != null) {
           evaluatedTypeArguments = typeArgsNode.arguments
-              .map((typeNode) => _resolveTypeAnnotation(typeNode))
+              .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
               .toList();
         }
 
@@ -7106,7 +7145,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       final typeArgsNode = node.typeArguments;
       if (typeArgsNode != null) {
         evaluatedTypeArguments = typeArgsNode.arguments
-            .map((typeNode) => _resolveTypeAnnotation(typeNode))
+            .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
             .toList();
         if (Logger.isDebug) {
           Logger.debug(
@@ -7187,7 +7229,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       final typeArgsNode = node.typeArguments;
       if (typeArgsNode != null) {
         evaluatedTypeArguments = typeArgsNode.arguments
-            .map((typeNode) => _resolveTypeAnnotation(typeNode))
+            .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
             .toList();
       }
 
@@ -7371,7 +7416,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
           try {
@@ -7403,7 +7451,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
           try {
@@ -7452,7 +7503,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final (positionalArgs, namedArgs) =
               evaluationResult as (List<Object?>, Map<String, Object?>);
           final evaluatedTypeArguments = node.typeArguments?.arguments
-              .map((typeNode) => _resolveTypeAnnotation(typeNode))
+              .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
               .toList();
           try {
             return callMember.call(
@@ -7526,7 +7580,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
 
@@ -9536,7 +9593,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
               final named = node.type as SNamedType;
               try {
                 _contextTypeArgs = named.typeArguments!.arguments
-                    .map((t) => _resolveTypeAnnotation(t))
+                    .map((t) => _resolveTypeAnnotation(
+          t,
+          preserveTypeArguments: true,
+        ))
                     .toList();
                 _contextTypeName = named.name?.name;
               } catch (_) {
@@ -9922,7 +9982,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         List<RuntimeType>? typeArgs;
         if (section.typeArguments != null) {
           typeArgs = section.typeArguments!.arguments
-              .map((t) => _resolveTypeAnnotation(t))
+              .map((t) => _resolveTypeAnnotation(
+          t,
+          preserveTypeArguments: true,
+        ))
               .toList();
         }
         if (fnTarget is Callable) {
@@ -10053,7 +10116,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     final typeArgsNode = node.typeArguments;
     if (typeArgsNode != null) {
       evaluatedTypeArguments = typeArgsNode.arguments
-          .map((typeNode) => _resolveTypeAnnotation(typeNode))
+          .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
           .toList();
     }
 
@@ -16294,7 +16360,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       if (typeName == 'FutureOr') {
         final argNodes = typeNode.typeArguments?.arguments;
         final inner = (argNodes != null && argNodes.isNotEmpty)
-            ? _resolveTypeAnnotation(argNodes.first)
+            ? _resolveTypeAnnotation(
+                argNodes.first,
+                preserveTypeArguments: true,
+              )
             : const NamedRuntimeType('dynamic');
         return futureOrAcceptsValue(
           expressionValue,
@@ -16914,11 +16983,13 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   RuntimeType _resolveTypeAnnotation(
     SAstNode? typeNode, {
     bool isAsync = false,
+    bool preserveTypeArguments = false,
   }) {
     return _resolveTypeAnnotationWithEnvironment(
       typeNode,
       environment,
       isAsync: isAsync,
+      preserveTypeArguments: preserveTypeArguments,
     );
   }
 
@@ -16953,7 +17024,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     bool preserveTypeArguments = false,
   }) {
     if (typeNode == null) {
-      return BridgedClass(nativeType: dynamic, name: 'dynamic');
+      return const NamedRuntimeType('dynamic');
     }
     if (typeNode is SNamedType) {
       String typeName;
@@ -16990,9 +17061,16 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         // `FutureOr` means `FutureOr<dynamic>`.
         final typeArgs = typeNode.typeArguments?.arguments;
         final inner = (typeArgs != null && typeArgs.isNotEmpty)
-            ? _resolveTypeAnnotationWithEnvironment(typeArgs.first, env)
+            ? _resolveTypeAnnotationWithEnvironment(
+                typeArgs.first,
+                env,
+                preserveTypeArguments: preserveTypeArguments,
+              )
             : const NamedRuntimeType('dynamic');
-        return normalizeRuntimeType(FutureOrRuntimeType(inner));
+        return _wrapNullableType(
+          typeNode,
+          normalizeRuntimeType(FutureOrRuntimeType(inner)),
+        );
       }
       try {
         final resolved = env.get(typeName);
@@ -17063,10 +17141,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           }
           // Need a representation for dynamic. Using a placeholder for now.
           // Ideally, have a predefined DynamicRuntimeType() instance.
-          return BridgedClass(
-            nativeType: Object,
-            name: 'dynamic',
-          ); // Corrected placeholder
+          return const NamedRuntimeType('dynamic');
         }
         throw RuntimeD4rtException("Type '$typeName' not found.");
       }
@@ -17432,7 +17507,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           final typeArgsNode = node.constructorName!.type!.typeArguments;
           if (typeArgsNode != null) {
             evaluatedTypeArguments = typeArgsNode.arguments
-                .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                 .toList();
           }
 
@@ -17532,7 +17610,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final typeArgsNode = node.constructorName!.type!.typeArguments;
         final rawTypeArgs = typeArgsNode != null
             ? typeArgsNode.arguments
-                  .map((typeNode) => _resolveTypeAnnotation(typeNode))
+                  .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
                   .toList()
             : null;
         if (typeArgsNode != null) {
@@ -17718,7 +17799,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       final typeArgsNode = node.constructorName!.type!.typeArguments;
       if (typeArgsNode != null) {
         evaluatedTypeArguments = typeArgsNode.arguments
-            .map((typeNode) => _resolveTypeAnnotation(typeNode))
+            .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
             .toList();
       }
 
@@ -17908,7 +17992,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       final typeArgsNode = node.constructorName?.type?.typeArguments;
       if (typeArgsNode != null) {
         evaluatedTypeArguments = typeArgsNode.arguments
-            .map((t) => _resolveTypeAnnotation(t))
+            .map((t) => _resolveTypeAnnotation(
+          t,
+          preserveTypeArguments: true,
+        ))
             .toList();
       }
       return typeValue.instantiateWith(
@@ -18124,7 +18211,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     final typeArgsNode = node.typeArguments;
     if (typeArgsNode != null) {
       evaluatedTypeArguments = typeArgsNode.arguments
-          .map((typeNode) => _resolveTypeAnnotation(typeNode))
+          .map((typeNode) => _resolveTypeAnnotation(
+          typeNode,
+          preserveTypeArguments: true,
+        ))
           .toList();
     }
 

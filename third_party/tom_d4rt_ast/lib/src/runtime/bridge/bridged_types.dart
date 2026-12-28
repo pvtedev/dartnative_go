@@ -499,6 +499,9 @@ class BridgedClass implements RuntimeType {
   /// or a value that compares equal still lands in a different bucket.
   @override
   int get hashCode => Object.hash(nativeType, name);
+
+  @override
+  String toString() => name;
 }
 
 /// Represents an instance of a bridged native class.

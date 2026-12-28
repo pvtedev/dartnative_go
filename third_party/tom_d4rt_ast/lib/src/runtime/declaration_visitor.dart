@@ -136,7 +136,7 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
             } else {
               environment.define(
                 aliasName,
-                BridgedClass(nativeType: Object, name: 'dynamic'),
+                const NamedRuntimeType('dynamic'),
               );
             }
             return;
@@ -179,7 +179,7 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
       case 'void':
         return BridgedClass(nativeType: Null, name: 'void');
       case 'dynamic':
-        return BridgedClass(nativeType: Object, name: 'dynamic');
+        return const NamedRuntimeType('dynamic');
       case 'FutureOr':
         return BridgedClass(nativeType: Object, name: 'FutureOr');
       case 'Record':
@@ -487,7 +487,7 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
         declaredReturnType = BridgedClass(nativeType: Object, name: typeName);
       }
     } else if (returnTypeNode == null) {
-      declaredReturnType = BridgedClass(nativeType: Object, name: 'dynamic');
+      declaredReturnType = const NamedRuntimeType('dynamic');
     } else {
       // For other TypeAnnotation types, use a generic placeholder
       declaredReturnType = BridgedClass(

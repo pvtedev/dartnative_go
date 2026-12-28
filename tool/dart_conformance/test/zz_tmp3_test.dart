@@ -20,16 +20,31 @@ Future<String> runSnippet(String name, String source) async {
 }
 void main() {
   test('probe', () async {
-    print(await runSnippet('nullable', r'''
-import 'package:expect/expect.dart';
-main() {
-  var x1 = <int?>[null];
-  final r = <String>[];
-  void ck(String n, bool b) { r.add('$n=$b'); }
-  try { Expect.type<List<int?>>(x1); r.add('typeIntQ=ok'); } catch (e) { r.add('typeIntQ=$e'); }
-  try { Expect.notType<List<int>>(x1); r.add('notTypeInt=ok'); } catch (e) { r.add('notTypeInt=$e'); }
-  throw r.join(' || ') + ' rt=' + x1.runtimeType.toString();
-}
-'''));;;
+    for (final entry in {
+      'f1raw': r'''
+import 'dart:async';
+class Embed<T> {}
+Type extractFutureOrType<T>() => Embed<FutureOr<T>>().runtimeType;
+main() { throw extractFutureOrType().toString(); }
+''',
+      'f1dyn': r'''
+import 'dart:async';
+class Embed<T> {}
+Type extractFutureOrType<T>() => Embed<FutureOr<T>>().runtimeType;
+main() { throw extractFutureOrType<dynamic>().toString(); }
+''',
+      'f2raw': r'''
+import 'dart:async';
+Type extractFutureOrType<T>() => FutureOr<T>;
+main() { throw extractFutureOrType().toString(); }
+''',
+      'f2dyn': r'''
+import 'dart:async';
+Type extractFutureOrType<T>() => FutureOr<T>;
+main() { throw extractFutureOrType<dynamic>().toString(); }
+''',
+    }.entries) {
+      print(await runSnippet(entry.key, entry.value));
+    }
   });
 }

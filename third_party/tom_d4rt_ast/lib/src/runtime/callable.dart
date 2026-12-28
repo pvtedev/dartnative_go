@@ -2020,13 +2020,15 @@ class InterpretedFunction implements Callable {
       for (final paramName in effectiveTypeParameterNames) {
         // Only define if not already defined by type arguments above
         if (!executionEnvironment.isDefinedLocally(paramName)) {
-          // Create a placeholder TypeParameter
-          final typeParam = TypeParameter(paramName);
-          executionEnvironment.define(paramName, typeParam);
+          // No explicit type argument: instantiate to the declared bound, or
+          // `dynamic` when the parameter is unbounded.
+          final declaredBound = typeParameterBounds[paramName];
+          final fallback = declaredBound ?? const NamedRuntimeType('dynamic');
+          executionEnvironment.define(paramName, fallback);
 
           if (Logger.isDebug) {
             Logger.debug(
-              "[InterpretedFunction._prepareExecutionEnvironment] Defined placeholder type parameter '$paramName'",
+              "[InterpretedFunction._prepareExecutionEnvironment] Defined default type parameter '$paramName' = ${fallback.name}",
             );
           }
         }
@@ -3025,6 +3027,7 @@ class InterpretedFunction implements Callable {
         !isInitializer &&
         !isAbstract &&
         hasNoParameters &&
+        typeParameterNames.isEmpty &&
         positionalArguments.isEmpty &&
         namedArguments.isEmpty &&
         (typeArguments == null || typeArguments.isEmpty) &&

@@ -1005,7 +1005,7 @@ class InterpretedClass implements Callable, RuntimeType {
       // there is not checked either.
       return List.generate(
         typeParameterNames.length,
-        (_) => BridgedClass(nativeType: Object, name: 'dynamic'),
+        (_) => const NamedRuntimeType('dynamic'),
       );
     } else if (providedTypeArguments.length != typeParameterNames.length) {
       throw RuntimeD4rtException(

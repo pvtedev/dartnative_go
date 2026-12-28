@@ -1340,10 +1340,12 @@ class FutureOrRuntimeType implements RuntimeType {
     if (identical(this, other)) return true;
     final a = normalizeRuntimeType(this);
     final b = other is RuntimeType ? normalizeRuntimeType(other) : other;
-    if (a is! FutureOrRuntimeType || b is! FutureOrRuntimeType) {
-      return a == b;
+    if (a is FutureOrRuntimeType) {
+      if (b is FutureOrRuntimeType) return a.inner == b.inner;
+      return a.inner == b;
     }
-    return a.inner == b.inner;
+    if (b is FutureOrRuntimeType) return a == b.inner;
+    return a == b;
   }
 
   @override
