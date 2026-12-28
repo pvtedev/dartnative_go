@@ -15865,10 +15865,14 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           );
         }
         return true;
-      case 'Object':
+      case 'Type':
+        return value is Type || value is RuntimeType;
+      case 'Function':
+        return value is Function || value is Callable;
       case 'dynamic':
-        return value !=
-            null; // Everything matches Object/dynamic (except null for Object)
+        return true;
+      case 'Object':
+        return value != null;
       default:
         // For user-defined types, try to resolve from environment
         try {
@@ -15877,8 +15881,13 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
             return value is InterpretedInstance &&
                 value.klass.isSubtypeOf(targetType);
           } else if (targetType is BridgedClass) {
-            return value is BridgedInstance &&
-                value.bridgedClass.isSubtypeOf(targetType);
+            if (value is BridgedInstance) {
+              return value.bridgedClass.isSubtypeOf(targetType);
+            }
+            if (value != null && targetType.isAssignable != null) {
+              return targetType.isAssignable!(value);
+            }
+            return false;
           }
         } catch (_) {
           // If type not found, assume it matches (lenient approach)
@@ -16806,6 +16815,9 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           break;
         case 'Function':
           result = shapeValue is Callable || shapeValue is Function;
+          break;
+        case 'Type':
+          result = expressionValue is Type || expressionValue is RuntimeType;
           break;
         case 'Object':
           // Null operands were handled by the nullable-type fast path above.
