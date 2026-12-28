@@ -1806,6 +1806,12 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       return value;
     }
 
+    if (name == 'FutureOr') {
+      // `FutureOr` without type arguments denotes `FutureOr<dynamic>`, whose
+      // normalized form is `dynamic`.
+      return const NamedRuntimeType('dynamic');
+    }
+
     if (Logger.isDebug) {
       Logger.debug(
         "[visitSimpleIdentifier] '$name' not found lexically or as bridge. Trying implicit 'this'.",
@@ -16899,13 +16905,15 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   /// [NullableRuntimeType] was built for) makes those agree. Top types and
   /// `Null` itself are already nullable and stay unwrapped.
   RuntimeType _wrapNullableType(STypeAnnotation? typeNode, RuntimeType resolved) {
-    if (typeNode == null || !typeNode.isNullable) return resolved;
-    if (resolved is NullableRuntimeType) return resolved;
+    if (typeNode == null || !typeNode.isNullable) {
+      return normalizeRuntimeType(resolved);
+    }
+    if (resolved is NullableRuntimeType) return normalizeRuntimeType(resolved);
     final name = resolved.name;
     if (name == 'dynamic' || name == 'void' || name == 'Null' || name.endsWith('?')) {
-      return resolved;
+      return normalizeRuntimeType(resolved);
     }
-    return NullableRuntimeType(resolved);
+    return normalizeRuntimeType(NullableRuntimeType(resolved));
   }
 
   // Resolve TypeAnnotation AST node to RuntimeType using a specific environment
@@ -16942,7 +16950,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       }
       if (typeName == "void") {
         // void is not a valid type literal expression; use Null as runtime placeholder
-        return BridgedClass(nativeType: Null, name: 'void');
+        return canonicalVoidType;
       }
       if (Logger.isDebug) {
         Logger.debug("[ResolveType] Resolving SNamedType: $typeName");
@@ -16955,7 +16963,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         final inner = (typeArgs != null && typeArgs.isNotEmpty)
             ? _resolveTypeAnnotationWithEnvironment(typeArgs.first, env)
             : const NamedRuntimeType('dynamic');
-        return FutureOrRuntimeType(inner);
+        return normalizeRuntimeType(FutureOrRuntimeType(inner));
       }
       try {
         final resolved = env.get(typeName);
@@ -18296,6 +18304,19 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
 
   @override
   Object? visitFunctionReference(SFunctionReference node) {
+    // `FutureOr<T>` is a built-in union type, not a name in the environment.
+    if (node.function is SSimpleIdentifier &&
+        (node.function as SSimpleIdentifier).name == 'FutureOr') {
+      final typeArgNodes = node.typeArguments?.arguments;
+      final inner = (typeArgNodes != null && typeArgNodes.isNotEmpty)
+          ? _resolveTypeAnnotationWithEnvironment(
+              typeArgNodes.first,
+              environment,
+              preserveTypeArguments: true,
+            )
+          : const NamedRuntimeType('dynamic');
+      return normalizeRuntimeType(FutureOrRuntimeType(inner));
+    }
     final target = node.function.accept<Object?>(this);
     final typeArgNodes = node.typeArguments?.arguments;
     if (typeArgNodes != null && typeArgNodes.isNotEmpty) {
@@ -18308,7 +18329,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           ),
       ];
       if (target is InterpretedClass || target is BridgedClass) {
-        return AppliedRuntimeType(target as RuntimeType, typeArgs);
+        return normalizeRuntimeType(AppliedRuntimeType(target as RuntimeType, typeArgs));
       }
       if (target is InterpretedFunction) {
         return InstantiatedCallable(target, typeArgs);

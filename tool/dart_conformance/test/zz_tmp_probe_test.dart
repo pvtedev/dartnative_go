@@ -28,29 +28,59 @@ Future<String> runSnippet(String name, String source) async {
 
 void main() {
   test('probe', () async {
-    print(await runSnippet('45313', r'''
-void testme<TT extends T Function<T>(T)>() {}
-main() {
-  throw 'RT=' + testme.runtimeType.toString();
+    print(await runSnippet('33392', r'''
+import 'dart:async';
+import 'package:expect/expect.dart';
+class B extends A<B> {}
+class A<T> {
+  int x(FutureOr<T> v) => 42;
+}
+void main() {
+  Expect.equals(new B().x(new B()), 42);
 }
 '''));
-    print(await runSnippet('46816', r'''
-class A<X extends num> {
-  void f<Y extends X>(Y y) {}
+    print(await runSnippet('45529', r'''
+import "package:expect/expect.dart";
+void main() {
+  final baz = Foo<Null>().baz;
+  Expect.equals(Baz<Bar<Null>?>, baz.runtimeType);
+  baz.v = baz.v;
 }
-typedef Func = void Function<Y extends int>(Y);
-main() {
-  A<num> a = new A<int>();
-  dynamic f = (a as A<int>).f;
-  throw 'RT=' + f.runtimeType.toString() + ' IS=' + (f is Func).toString();
+class Bar<T> {}
+class Foo<T> extends Quux<Bar<T>> {}
+class Baz<T> { Baz(this.v); T v; }
+class Quux<T> { final baz = Baz<T?>(null); }
+'''));
+    print(await runSnippet('futureOr_norm', r'''
+import 'dart:async';
+import 'package:expect/expect.dart';
+Type extractType<T>() => T;
+class Embed<T> {}
+Type extractFutureOrType<T>() => Embed<FutureOr<T>>().runtimeType;
+void main() {
+  print('a=' + extractType<FutureOr>().toString() + ' b=' + extractType<dynamic>().toString());
+  Expect.equals(extractType<FutureOr>(), extractType<dynamic>());
+  Expect.equals(extractType<FutureOr<Object>>(), extractType<Object>());
+  Expect.equals(extractType<Embed<dynamic>>(), extractFutureOrType());
 }
 '''));
-    print(await runSnippet('45313b', r'''
-typedef TEST_TYPEDEF<TT extends T Function<T>(T)> =
-    void Function<TTT extends TT>();
-void testme<TT extends T Function<T>(T)>() {}
-main() {
-  throw 'RT=' + testme.runtimeType.toString();
+    print(await runSnippet('future_or_never', r'''
+import 'dart:async';
+import 'package:expect/expect.dart';
+bool typeTest<T>(dynamic val) => val is T;
+bool futureOrTypeTest<T>(dynamic val) => val is FutureOr<T>;
+Type typeOf<T>() => T;
+void main() {
+  print('1=' + typeTest<FutureOr<Never?>>(null).toString());
+  print('2=' + futureOrTypeTest<Never?>(null).toString());
+  print('3=' + typeTest<FutureOr<Never>>(null).toString());
+  print('4=' + futureOrTypeTest<Never>(null).toString());
+  print('5=' + typeTest<FutureOr<Never>?>(null).toString());
+  final nullable = typeOf<FutureOr<Never>?>();
+  final expected = typeOf<Future<Never>?>();
+  print('n=$nullable e=$expected eq=${nullable == expected}');
+  final values = <FutureOr<Never>?>[null];
+  print('isListFutureNever=${values is List<Future<Never>>}');
 }
 '''));
   });

@@ -3756,17 +3756,23 @@ class InterpretedInstance implements RuntimeValue {
   /// `Box<dynamic>`.
   Object get runtimeTypeValue {
     final arguments = typeArguments;
-    if (arguments == null || arguments.isEmpty) return klass;
+    if (arguments == null || arguments.isEmpty) {
+      return normalizeRuntimeType(klass);
+    }
+    final normalizedArgs = [
+      for (final a in arguments) normalizeRuntimeType(a),
+    ];
     final names = klass.typeParameterNames;
-    var defaults = arguments.length == names.length;
+    var defaults = normalizedArgs.length == names.length;
     for (var i = 0; defaults && i < names.length; i++) {
       // Omitted arguments arrive as `dynamic`, bounded or not.
-      final name = arguments[i].name;
+      final name = normalizedArgs[i].name;
       defaults =
           name == 'dynamic' ||
           name == klass.typeParameterBounds[names[i]]?.name;
     }
-    return defaults ? klass : InterpretedGenericType(klass, arguments);
+    if (defaults) return normalizeRuntimeType(klass);
+    return normalizeRuntimeType(AppliedRuntimeType(klass, normalizedArgs));
   }
 
   // Implémentation de RuntimeValue.valueType (précédemment runtimeType)
@@ -3779,9 +3785,9 @@ class InterpretedInstance implements RuntimeValue {
   RuntimeType get valueType {
     final args = typeArguments;
     if (args != null && args.isNotEmpty) {
-      return AppliedRuntimeType(klass, args);
+      return normalizeRuntimeType(AppliedRuntimeType(klass, args));
     }
-    return klass;
+    return normalizeRuntimeType(klass);
   }
 
   /// Recursion guard for the `==` and `hashCode` overrides below. Keyed by
@@ -5368,16 +5374,18 @@ class FunctionTypedefType implements RuntimeType {
         positional.add(paramType);
       }
     }
-    return FunctionRuntimeType(
-      returnType: returnType,
-      positionalParameterTypes: positional,
-      optionalPositionalParameterTypes: optionalPositional,
-      namedParameterTypes: named,
-      requiredNamedParameters: requiredNamed,
-      typeParameterNames: innerNames,
-      typeParameterBounds: innerBounds,
-      typeParameterCount: innerNames.length,
-    );
+    return normalizeRuntimeType(
+      FunctionRuntimeType(
+        returnType: returnType,
+        positionalParameterTypes: positional,
+        optionalPositionalParameterTypes: optionalPositional,
+        namedParameterTypes: named,
+        requiredNamedParameters: requiredNamed,
+        typeParameterNames: innerNames,
+        typeParameterBounds: innerBounds,
+        typeParameterCount: innerNames.length,
+      ),
+    ) as FunctionRuntimeType;
   }
 
   /// Resolves this typedef to the structural function type it stands for,

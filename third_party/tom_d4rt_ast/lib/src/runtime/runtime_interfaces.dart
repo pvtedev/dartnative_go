@@ -437,6 +437,19 @@ bool _runtimeTypeStructurallyEqual(
     if (ai != null || bi != null) return ai != null && ai == bi;
     return a.name == b.name;
   }
+  // Compare structural types in normalized form: type equality in Dart is
+  // defined on NORM types (`Never?` is `Null`, `FutureOr<Object>` is `Object`,
+  // generic bounds are normalized, ...).
+  a = normalizeRuntimeType(a);
+  b = normalizeRuntimeType(b);
+  if (identical(a, b)) return true;
+  if (a is TypeParameter || b is TypeParameter) {
+    if (a is! TypeParameter || b is! TypeParameter) return false;
+    final ai = leftVars[a.name];
+    final bi = rightVars[b.name];
+    if (ai != null || bi != null) return ai != null && ai == bi;
+    return a.name == b.name;
+  }
   if (a is NullableRuntimeType || b is NullableRuntimeType) {
     if (a is! NullableRuntimeType || b is! NullableRuntimeType) return false;
     return _runtimeTypeStructurallyEqual(
@@ -519,9 +532,13 @@ bool _runtimeTypeStructurallyEqual(
     );
   }
   if (a is NamedRuntimeType || b is NamedRuntimeType) {
-    return a is NamedRuntimeType &&
-        b is NamedRuntimeType &&
-        a.name == b.name;
+    if (a is NamedRuntimeType && b is NamedRuntimeType) {
+      return a.name == b.name;
+    }
+    final named = a is NamedRuntimeType ? a : b as NamedRuntimeType;
+    final other = a is NamedRuntimeType ? b : a;
+    if (other is BridgedClass) return named.name == other.name;
+    return false;
   }
   return a == b;
 }

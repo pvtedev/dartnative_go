@@ -533,13 +533,15 @@ class InterpretedFunction implements Callable {
     STypeAnnotation? typeNode,
     RuntimeType resolved,
   ) {
-    if (typeNode == null || !typeNode.isNullable) return resolved;
-    if (resolved is NullableRuntimeType) return resolved;
+    if (typeNode == null || !typeNode.isNullable) {
+      return normalizeRuntimeType(resolved);
+    }
+    if (resolved is NullableRuntimeType) return normalizeRuntimeType(resolved);
     final name = resolved.name;
     if (name == 'dynamic' || name == 'void' || name == 'Null' || name.endsWith('?')) {
-      return resolved;
+      return normalizeRuntimeType(resolved);
     }
-    return NullableRuntimeType(resolved);
+    return normalizeRuntimeType(NullableRuntimeType(resolved));
   }
 
   // Helper method for dynamic type resolution (similar to InterpreterVisitor logic)
@@ -557,8 +559,19 @@ class InterpretedFunction implements Callable {
         );
       }
 
-      if (typeName == 'void') return const NamedRuntimeType('void');
+      if (typeName == 'void') return canonicalVoidType;
       if (typeName == 'dynamic') return const NamedRuntimeType('dynamic');
+      if (typeName == 'FutureOr') {
+        final typeArgs = typeNode.typeArguments?.arguments;
+        final inner = (typeArgs != null && typeArgs.isNotEmpty)
+            ? _resolveTypeAnnotationDynamic(
+                typeArgs.first,
+                env,
+                preserveTypeArguments: true,
+              )
+            : const NamedRuntimeType('dynamic');
+        return normalizeRuntimeType(FutureOrRuntimeType(inner));
+      }
 
       // PR #8: `p.Name` is looked up through its prefix; the bare name would
       // bind a same-named local class, or fail and leave the binding
@@ -1363,16 +1376,18 @@ class InterpretedFunction implements Callable {
       for (final name in tpNames)
         (typeEnv.readBinding(name) as TypeParameter?)?.bound,
     ];
-    return _cachedCallableRuntimeType = FunctionRuntimeType(
-      returnType: returnType,
-      positionalParameterTypes: positional,
-      optionalPositionalParameterTypes: optionalPositional,
-      namedParameterTypes: named,
-      requiredNamedParameters: requiredNamed,
-      typeParameterNames: tpNames,
-      typeParameterBounds: tpBounds,
-      typeParameterCount: tpNames.length,
-    );
+    return _cachedCallableRuntimeType = normalizeRuntimeType(
+      FunctionRuntimeType(
+        returnType: returnType,
+        positionalParameterTypes: positional,
+        optionalPositionalParameterTypes: optionalPositional,
+        namedParameterTypes: named,
+        requiredNamedParameters: requiredNamed,
+        typeParameterNames: tpNames,
+        typeParameterBounds: tpBounds,
+        typeParameterCount: tpNames.length,
+      ),
+    ) as FunctionRuntimeType;
   }
 
   /// The structural runtime type of this callable after binding its generic
@@ -1388,17 +1403,19 @@ class InterpretedFunction implements Callable {
     }
     final substituted = _substituteTypeParams(base, subst);
     if (substituted is FunctionRuntimeType) {
-      return FunctionRuntimeType(
-        returnType: substituted.returnType,
-        positionalParameterTypes: substituted.positionalParameterTypes,
-        optionalPositionalParameterTypes:
-            substituted.optionalPositionalParameterTypes,
-        namedParameterTypes: substituted.namedParameterTypes,
-        requiredNamedParameters: substituted.requiredNamedParameters,
-        typeParameterCount: 0,
+      return normalizeRuntimeType(
+        FunctionRuntimeType(
+          returnType: substituted.returnType,
+          positionalParameterTypes: substituted.positionalParameterTypes,
+          optionalPositionalParameterTypes:
+              substituted.optionalPositionalParameterTypes,
+          namedParameterTypes: substituted.namedParameterTypes,
+          requiredNamedParameters: substituted.requiredNamedParameters,
+          typeParameterCount: 0,
+        ),
       );
     }
-    return substituted;
+    return normalizeRuntimeType(substituted);
   }
 
   // Private constructor for bind

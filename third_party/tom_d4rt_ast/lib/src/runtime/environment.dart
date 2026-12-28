@@ -2893,20 +2893,25 @@ class Environment {
   // Placeholder helper to get RuntimeType - needs actual implementation
   RuntimeType? getRuntimeType(Object? value) {
     if (value is InterpretedInstance) {
-      return value.klass; // InterpretedClass is a RuntimeType
+      return normalizeRuntimeType(value.valueType);
     }
     if (value is BridgedInstance) {
-      return value.bridgedClass; // BridgedClass is a RuntimeType
+      if (value.typeArguments.isNotEmpty) {
+        return normalizeRuntimeType(
+          AppliedRuntimeType(value.bridgedClass, value.typeArguments),
+        );
+      }
+      return normalizeRuntimeType(value.bridgedClass);
     }
     // G-DOV2-7 FIX: Handle InterpretedEnumValue - return its parent enum as the type
     if (value is InterpretedEnumValue) {
-      return value.parentEnum; // InterpretedEnum is a RuntimeType
+      return normalizeRuntimeType(value.parentEnum);
     }
     // Bucket #4 fix: Handle BridgedEnumValue so extension lookups against the
     // enum's parent BridgedEnum can succeed (e.g. WidgetStateOperators on a
     // WidgetState value).
     if (value is BridgedEnumValue) {
-      return value.enumType;
+      return normalizeRuntimeType(value.enumType);
     }
     // SCC46: the same for a value that reaches us UNWRAPPED — a native `Enum`
     // straight off a bridge return or a call argument. Without this branch it
@@ -2926,12 +2931,14 @@ class Environment {
     // `is FunctionType` checks and function return-type validation compare real
     // parameter/return shapes instead of collapsing to plain `Function`.
     if (value is InterpretedFunction) {
-      return value.callableRuntimeType;
+      return normalizeRuntimeType(value.callableRuntimeType);
     }
     if (value is InstantiatedCallable) {
       final target = value.target;
       if (target is InterpretedFunction) {
-        return target.instantiateCallableRuntimeType(value.typeArguments);
+        return normalizeRuntimeType(
+          target.instantiateCallableRuntimeType(value.typeArguments),
+        );
       }
     }
     // DFUB5: derive a structural record type from the record's live field
@@ -2947,9 +2954,11 @@ class Environment {
         named[key] =
             getRuntimeType(fieldValue) ?? const NamedRuntimeType('dynamic');
       });
-      return RecordRuntimeType(
-        positionalFieldTypes: positional,
-        namedFieldTypes: named,
+      return normalizeRuntimeType(
+        RecordRuntimeType(
+          positionalFieldTypes: positional,
+          namedFieldTypes: named,
+        ),
       );
     }
     // Handle Dart primitive/core types by looking them up in the environment
