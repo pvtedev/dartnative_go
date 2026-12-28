@@ -429,6 +429,26 @@ class VariableCell {
   String? _tombstoneMessage;
   bool _initializing = false;
 
+  /// Read-time declared-type check installed when a hot reload adopts a new
+  /// declared type over a value stored by an earlier generation
+  /// (`existing_static_field_changes_type*`): the stored value is kept (VM
+  /// rule), but reading it through the new declaration must throw when it
+  /// provably no longer inhabits the type. Null / not enforced in the
+  /// generation that created the cell — writes were checked (or not) then,
+  /// and a read check would only duplicate that with worse information.
+  Object? Function(Object? value)? _readTypeCheck;
+  bool _enforceReadTypeCheck = false;
+
+  Object? Function(Object? value)? get readTypeCheck => _readTypeCheck;
+
+  bool get enforceReadTypeCheck => _enforceReadTypeCheck;
+
+  /// Installs [check] as the enforced read-time declared-type check.
+  void installReadTypeCheck(Object? Function(Object? value) check) {
+    _readTypeCheck = check;
+    _enforceReadTypeCheck = true;
+  }
+
   /// Generation that last wrote [_value]. Diagnostics only.
   int generation = 0;
 
@@ -482,6 +502,9 @@ class VariableCell {
     String? initializerKey,
     bool tombstoned = false,
     String? tombstoneMessage,
+    bool restoreTypeCheck = false,
+    Object? Function(Object? value)? readTypeCheck,
+    bool enforceReadTypeCheck = false,
   }) {
     _value = value;
     _initialized = initialized;
@@ -490,6 +513,16 @@ class VariableCell {
     if (initializerKey != null) _initializerKey = initializerKey;
     _tombstoned = tombstoned;
     _tombstoneMessage = tombstoneMessage;
+    if (restoreTypeCheck) {
+      _readTypeCheck = readTypeCheck;
+      _enforceReadTypeCheck = enforceReadTypeCheck;
+    }
+  }
+
+  Object? _checkedValue(Object? value) {
+    final check = _readTypeCheck;
+    if (!_enforceReadTypeCheck || check == null) return value;
+    return check(value);
   }
 
   bool get hasInitializer => _initializer != null || _initializerNode != null;
@@ -519,7 +552,7 @@ class VariableCell {
         } finally {
           _initializing = false;
         }
-        return _value;
+        return _checkedValue(_value);
       }
       if (isLate) {
         throw LateInitializationError(
@@ -528,7 +561,7 @@ class VariableCell {
         );
       }
     }
-    return _value;
+    return _checkedValue(_value);
   }
 
   /// Writes [next]. Throws on a second write to a `final` cell, matching Dart.
@@ -1858,8 +1891,9 @@ class DeclarationRegistry {
   void adoptLateInitializer(
     DeclarationKey key,
     Object? Function() initializer,
-    SAstNode? initializerNode,
-  ) {
+    SAstNode? initializerNode, {
+    Object? Function(Object? value)? readTypeCheck,
+  }) {
     if (_journalOpen) {
       if (key.moduleUri.isNotEmpty) _redeclaredModules.add(key.moduleUri);
       _publishedVariablesInGen.add(key);
@@ -1873,6 +1907,8 @@ class DeclarationRegistry {
     final previousInitialized = cell.isInitialized;
     final previousTombstoned = cell.isTombstoned;
     final previousTombstoneMsg = cell.tombstoneMessage;
+    final previousReadTypeCheck = cell.readTypeCheck;
+    final previousEnforceReadTypeCheck = cell.enforceReadTypeCheck;
     journalUndo(() {
       cell.restore(
         value: previousValue,
@@ -1882,8 +1918,12 @@ class DeclarationRegistry {
         initializerKey: previousKey,
         tombstoned: previousTombstoned,
         tombstoneMessage: previousTombstoneMsg,
+        restoreTypeCheck: true,
+        readTypeCheck: previousReadTypeCheck,
+        enforceReadTypeCheck: previousEnforceReadTypeCheck,
       );
     });
+    if (readTypeCheck != null) cell.installReadTypeCheck(readTypeCheck);
     cell.adoptInitializer(initializer, initializerNode);
   }
 
@@ -1935,8 +1975,9 @@ class DeclarationRegistry {
   bool adoptVariableInitializer(
     DeclarationKey key,
     Object? Function() initializer,
-    SAstNode? initializerNode,
-  ) {
+    SAstNode? initializerNode, {
+    Object? Function(Object? value)? readTypeCheck,
+  }) {
     if (_journalOpen) {
       if (key.moduleUri.isNotEmpty) _redeclaredModules.add(key.moduleUri);
       _publishedVariablesInGen.add(key);
@@ -1950,6 +1991,8 @@ class DeclarationRegistry {
     final previousInitialized = cell.isInitialized;
     final previousTombstoned = cell.isTombstoned;
     final previousTombstoneMsg = cell.tombstoneMessage;
+    final previousReadTypeCheck = cell.readTypeCheck;
+    final previousEnforceReadTypeCheck = cell.enforceReadTypeCheck;
     journalUndo(() {
       cell.restore(
         value: previousValue,
@@ -1959,8 +2002,12 @@ class DeclarationRegistry {
         initializerKey: previousKey,
         tombstoned: previousTombstoned,
         tombstoneMessage: previousTombstoneMsg,
+        restoreTypeCheck: true,
+        readTypeCheck: previousReadTypeCheck,
+        enforceReadTypeCheck: previousEnforceReadTypeCheck,
       );
     });
+    if (readTypeCheck != null) cell.installReadTypeCheck(readTypeCheck);
     final kept = cell.adoptInitializer(initializer, initializerNode);
     if (!kept) swaps++;
     return kept;

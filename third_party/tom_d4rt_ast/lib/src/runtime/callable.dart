@@ -2830,6 +2830,28 @@ class InterpretedFunction implements Callable {
     Map<String, Object?> namedArguments,
     List<RuntimeType>? typeArguments,
   ) {
+    // Unbound generative-constructor tear-off (`C.new`, `Check<int>.new`):
+    // a direct `C()` call binds a fresh instance before invoking the
+    // constructor, but a tear-off value reaches _callImpl unbound and the
+    // initializer path would read `this` out of a closure that has none.
+    // Create + bind here, exactly as instance creation does; the bound
+    // call then runs initializers/body and returns the instance. The
+    // type arguments on a constructor tear-off are the CLASS's (Dart
+    // constructors declare no type parameters of their own), which is
+    // what createAndInitializeInstance expects.
+    if (isInitializer &&
+        !isFactory &&
+        boundThis == null &&
+        ownerType is InterpretedClass) {
+      final klass = ownerType as InterpretedClass;
+      final instance = klass.createAndInitializeInstance(visitor, typeArguments);
+      return bind(instance).call(
+        visitor,
+        positionalArguments,
+        namedArguments,
+        typeArguments,
+      );
+    }
     // Fast path: synchronous 0-parameter expression-body getter/method
     // (e.g. `double get _w => widget.width;`). Needs no per-call Environment
     // or parameter binding — runs directly in `_closure`.
@@ -7923,8 +7945,52 @@ class InterpretedFunction implements Callable {
     _scheduleStateMachineRun(visitor, initialState);
   }
 
+  /// This function value spelled as the VM spells its type:
+  /// `(A) => bool`. When the declared return type is `dynamic` (an
+  /// unannotated closure — `(A a) => true`), the return type is inferred
+  /// from a literal expression body, as the VM's closure type does.
+  String get vmFunctionTypeName {
+    final rt = callableRuntimeType;
+    if (rt is FunctionRuntimeType) {
+      var ret = rt.returnType;
+      if (ret.name == 'dynamic') {
+        ret = _inferLiteralReturnType() ?? ret;
+      }
+      final parts = <String>[
+        ...rt.positionalParameterTypes.map(vmRuntimeTypeName),
+        if (rt.optionalPositionalParameterTypes.isNotEmpty)
+          '[${rt.optionalPositionalParameterTypes.map(vmRuntimeTypeName).join(', ')}]',
+        if (rt.namedParameterTypes.isNotEmpty)
+          '{${rt.namedParameterTypes.entries.map((e) => '${vmRuntimeTypeName(e.value)} ${e.key}').join(', ')}}',
+      ];
+      return '(${parts.join(', ')}) => ${vmRuntimeTypeName(ret)}';
+    }
+    return vmRuntimeTypeName(rt);
+  }
+
+  RuntimeType? _inferLiteralReturnType() {
+    final body = _body;
+    if (body is SExpressionFunctionBody) {
+      final e = body.expression;
+      if (e is SBooleanLiteral) return const NamedRuntimeType('bool');
+      if (e is SIntegerLiteral) return const NamedRuntimeType('int');
+      if (e is SDoubleLiteral) return const NamedRuntimeType('double');
+      if (e is SSimpleStringLiteral) return const NamedRuntimeType('String');
+      if (e is SNullLiteral) return const NamedRuntimeType('Null');
+    }
+    return null;
+  }
+
+  /// What a script sees from `someFunction.toString()` / interpolation:
+  /// the VM's `Closure: (A) => bool` spelling, not an internal debug form.
   @override
-  String toString() => '<fn ${_name ?? '<anonymous>'}>';
+  String toString() {
+    try {
+      return 'Closure: $vmFunctionTypeName';
+    } catch (_) {
+      return '<fn ${_name ?? '<anonymous>'}>';
+    }
+  }
 
   // Helper to recursively search for invocations with await in arguments
   static SAstNode? _findInvocationWithAwaitInArguments(SAstNode node) {

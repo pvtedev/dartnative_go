@@ -1421,13 +1421,15 @@ class AstModuleLoader implements ModuleContext {
       }
     }
 
-    visitDeclarations((decl) => decl is SEnumDeclaration);
-    // Bug-43 / forward-class-reference FIX (mirrors D4rtRunner): defer
-    // every class's static-field initializer evaluation until ALL class and
-    // mixin members have been registered. Without this, a `static const`
-    // list that uses a class defined later in source order fails with
-    // "does not have an unnamed constructor that accepts arguments" because
-    // the referenced class's constructors have not been populated yet.
+    // Classes/mixins BEFORE enums, mirroring D4rtRunner's entry path: an
+    // enum constant's arguments can invoke const constructors of classes
+    // declared in the same library (`enum_referent_shape_change_add`),
+    // which on a hot reload only exist in their new shape once the class
+    // pass has run — visiting enums first fails the whole reload with
+    // "does not have an unnamed constructor" against the stale shape.
+    // Class static-field initializers stay deferred (Bug-43 below) and are
+    // drained after the enum pass, so statics referencing enum values
+    // still resolve.
     interpreter.deferStaticFieldInits = true;
     try {
       visitDeclarations(
@@ -1436,6 +1438,7 @@ class AstModuleLoader implements ModuleContext {
     } finally {
       interpreter.deferStaticFieldInits = false;
     }
+    visitDeclarations((decl) => decl is SEnumDeclaration);
     interpreter.runDeferredStaticInitializers();
     visitDeclarations((decl) => decl is SFunctionDeclaration);
     visitDeclarations((decl) => decl is SExtensionDeclaration);

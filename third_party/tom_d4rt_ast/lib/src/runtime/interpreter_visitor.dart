@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' as io;
 import 'package:tom_d4rt_ast/runtime.dart';
 
 import 'declaration_registry.dart';
@@ -1107,6 +1106,137 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     return typeNode.runtimeType.toString();
   }
 
+  /// [value]'s type spelled as the VM spells it in subtype error messages
+  /// (`List<B>`, `(A) => bool`, `B`), recovering a collection's written type
+  /// arguments from the record made at creation when the host collection
+  /// itself is erased.
+  String _vmValueTypeName(Object? value) {
+    if (value == null) return 'Null';
+    if (value is InterpretedFunction) return value.vmFunctionTypeName;
+    if (value is InstantiatedCallable) {
+      final target = value.target;
+      if (target is InterpretedFunction) return target.vmFunctionTypeName;
+    }
+    final native = value is BridgedInstance ? value.nativeObject : value;
+    if (native is List || native is Set || native is Map) {
+      final written = WrittenCollectionType.of(native);
+      if (written != null) {
+        var cn = written.className;
+        if (cn.startsWith('_')) cn = cn.substring(1);
+        return '$cn<${written.typeArguments.map(vmRuntimeTypeName).join(', ')}>';
+      }
+      if (value is BridgedInstance && value.typeArguments.isNotEmpty) {
+        return '${value.bridgedClass.name}<'
+            '${value.typeArguments.map(vmRuntimeTypeName).join(', ')}>';
+      }
+    }
+    final rt = environment.getRuntimeType(value);
+    if (rt != null) return vmRuntimeTypeName(rt);
+    if (value is InterpretedInstance) return value.klass.name;
+    return value.runtimeType.toString();
+  }
+
+  /// The VM-style subtype error message for [value] read through a
+  /// declaration of [typeNode] (resolved in [env]) after a hot reload
+  /// changed that declaration — or null when [value] provably inhabits it.
+  ///
+  /// Conservative by design, matching the interpreter's other binding
+  /// checks: an unresolvable declared type, a top type, or a value whose
+  /// type cannot be determined never produces an error. Collections are
+  /// checked against their WRITTEN type arguments when recorded (an empty
+  /// `List<B>` is not a `List<A>` even though it holds no elements), and
+  /// function types structurally (`(A) => bool` vs `(B) => bool`).
+  String? typeMismatchForReloadedRead(
+    STypeAnnotation typeNode,
+    Object? value,
+    Environment env,
+  ) {
+    final saved = environment;
+    environment = env;
+    try {
+      final RuntimeType declared;
+      try {
+        declared = InterpretedFunction.resolveTypeAnnotationDynamic(
+          typeNode,
+          env,
+          preserveTypeArguments: true,
+        );
+      } catch (_) {
+        return null;
+      }
+      if (isTopTypeName(declared.name) || declared.name == 'void') {
+        return null;
+      }
+      if (value == null) {
+        if (typeNode.isNullable || declared is NullableRuntimeType) {
+          return null;
+        }
+        return "type 'Null' is not a subtype of type "
+            "'${vmRuntimeTypeName(declared)}'";
+      }
+      // Written collection arguments first: _valueHasType can only see
+      // elements, and an empty List<B> would pass a List<A> check there.
+      if (declared is AppliedRuntimeType &&
+          (declared.baseType.name == 'List' ||
+              declared.baseType.name == 'Set' ||
+              declared.baseType.name == 'Map')) {
+        final native = value is BridgedInstance
+            ? value.nativeObject
+            : value;
+        if (native is List || native is Set || native is Map) {
+          List<RuntimeType>? actualArgs;
+          final written = WrittenCollectionType.of(native);
+          if (written != null) {
+            actualArgs = written.typeArguments;
+          } else if (value is BridgedInstance &&
+              value.typeArguments.isNotEmpty) {
+            actualArgs = value.typeArguments;
+          } else {
+            actualArgs = env.appliedRuntimeTypeOf(value)?.typeArguments;
+          }
+          if (actualArgs != null &&
+              actualArgs.length == declared.typeArguments.length) {
+            for (var i = 0; i < actualArgs.length; i++) {
+              if (!writtenTypeArgumentIsSubtype(
+                actualArgs[i],
+                declared.typeArguments[i],
+              )) {
+                return "type '${_vmValueTypeName(value)}' is not a subtype "
+                    "of type '${vmRuntimeTypeName(declared)}'";
+              }
+            }
+          }
+        }
+      }
+      bool ok;
+      try {
+        ok = _valueHasType(typeNode, value);
+      } catch (_) {
+        return null;
+      }
+      if (ok) return null;
+      return "type '${_vmValueTypeName(value)}' is not a subtype of type "
+          "'${vmRuntimeTypeName(declared)}'";
+    } finally {
+      environment = saved;
+    }
+  }
+
+  /// A read-time checker for a [VariableCell] whose declared type may have
+  /// been changed by a hot reload underneath a value stored by an earlier
+  /// generation. Null when the declaration carries no type.
+  Object? Function(Object?)? _makeReloadReadChecker(
+    STypeAnnotation? typeNode,
+    Environment env,
+  ) {
+    if (typeNode == null) return null;
+    return (Object? value) {
+      final message = typeMismatchForReloadedRead(typeNode, value, env);
+      if (message != null) throw D4rtTypeError(message);
+      return value;
+    };
+  }
+
   /// Checks [value] against [typeNode] when [checkedImplicitDowncasts] is
   /// enabled, throwing [D4rtTypeError] on mismatch. Uses primitive fast paths
   /// and delegates complex types (including [FunctionTypedefType] and
@@ -1496,14 +1626,25 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       // stored value survives.
       final cell = existing;
       environment.defineCell(varName, cell);
+      // The new generation's declared type now governs reads of the kept
+      // value: install the read-time check so a value stored under the old
+      // type that no longer inhabits the new one throws on read, as the VM's
+      // typed load does.
+      final readTypeCheck = _makeReloadReadChecker(list.type, environment);
       if (list.isLate) {
-        registry.adoptLateInitializer(key, runInitializer, initializerNode);
+        registry.adoptLateInitializer(
+          key,
+          runInitializer,
+          initializerNode,
+          readTypeCheck: readTypeCheck,
+        );
         continue;
       }
       final kept = registry.adoptVariableInitializer(
         key,
         runInitializer,
         initializerNode,
+        readTypeCheck: readTypeCheck,
       );
       if (kept) continue;
       registry.setVariableFromInitializer(key, runInitializer());
@@ -7986,6 +8127,33 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       throw RuntimeD4rtException(
         "Undefined static property '$propertyName' on enum '${target.name}'.",
       );
+    } else if (target is AppliedRuntimeType) {
+      // `Check<int>.new` — a generic class constructor tear-off. The type
+      // arguments arrive as an AppliedRuntimeType target (visitFunctionReference);
+      // `.new` tears off the unnamed constructor instantiated with them.
+      final base = target.baseType;
+      if (propertyName == 'new') {
+        if (base is InterpretedClass) {
+          final ctor = base.findConstructor('');
+          if (ctor != null) {
+            return InstantiatedCallable(ctor, target.typeArguments);
+          }
+          if (base.constructors.isEmpty) return base;
+          throw RuntimeD4rtException(
+            "Class '${base.name}' does not have an unnamed constructor.",
+          );
+        }
+        if (base is BridgedClass) {
+          throw UnimplementedD4rtException(
+            "Tear-off for bridged constructors ('${base.name}.new') is not yet supported.",
+          );
+        }
+      }
+      if (propertyName == 'hashCode') return target.hashCode;
+      if (propertyName == 'runtimeType') return target.runtimeType;
+      throw RuntimeD4rtException(
+        "Undefined static member '$propertyName' on class '${base.name}'.",
+      );
     } else if (target is InterpretedClass) {
       // Static Access (no change)
       try {
@@ -11746,7 +11914,9 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           if (fnStr.startsWith('<fn ') && fnStr.endsWith('>')) {
             return fnStr.substring(4, fnStr.length - 1);
           }
-          return fnStr;
+          // Function toString() is the VM's `Closure: ...` spelling; the
+          // SDK's return-mismatch messages name the function itself.
+          return currentCallable.entryName ?? '<anonymous>';
         }
 
         String? cachedFunctionName;
@@ -13956,9 +14126,18 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     final staticFieldMeta =
         <
           String,
-          (bool isLate, bool isFinal, bool isConst, SAstNode? initializer)
+          (
+            bool isLate,
+            bool isFinal,
+            bool isConst,
+            SAstNode? initializer,
+            STypeAnnotation? declaredType,
+          )
         >{};
     final staticFieldFlags = <String, String>{};
+    // Statics whose cell predates this generation: only these get the
+    // reload read-time type check (see VariableCell.installReadTypeCheck).
+    final reloadedStaticFieldNames = <String>{};
     for (final member in node.body.members) {
       if (member is SFieldDeclaration && member.isStatic) {
         final isLate = member.fields!.isLate;
@@ -13972,6 +14151,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
             isFinal,
             isConst,
             variable.initializer,
+            member.fields!.type,
           );
           staticFieldFlags[fieldName] = '$isFinal|$isConst|$isLate';
           if (isConst) {
@@ -13988,6 +14168,9 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
               '${klass.name}#$fieldName',
               'static',
             );
+            if (registry.variableCellFor(key) != null) {
+              reloadedStaticFieldNames.add(fieldName);
+            }
             if (registry.variableCellFor(key) == null) {
               final initializerNode = variable.initializer;
               registry.registerVariable(
@@ -14055,11 +14238,14 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         environment = staticFieldEvalEnv;
         for (final variable in staticFieldDecls) {
           final fieldName = variable.name!.name;
-          final (isLate, isFinal, isConst, initializer) =
+          final (isLate, isFinal, isConst, initializer, declaredType) =
               staticFieldMeta[fieldName]!;
           final cell = klass.staticCells[fieldName];
 
           if (cell != null) {
+            final readTypeCheck = reloadedStaticFieldNames.contains(fieldName)
+                ? _makeReloadReadChecker(declaredType, savedEnvOnEntry)
+                : null;
             // Phase 3: keep the stored value unless the initializer changed.
             if (isLate) {
               registry!.adoptLateInitializer(
@@ -14074,6 +14260,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                   }
                 },
                 initializer,
+                readTypeCheck: readTypeCheck,
               );
               continue;
             }
@@ -14091,6 +14278,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                 }
               },
               initializer,
+              readTypeCheck: readTypeCheck,
             );
             if (kept) continue;
             if (isConst) _constContextDepth++;
@@ -17211,11 +17399,6 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
 
   @override
   Object? visitInstanceCreationExpression(SInstanceCreationExpression node) {
-    if (node.constructorName?.type?.name?.name == 'Fruit') {
-      io.stderr.writeln(
-        'PROBE visitICE visitor=${identityHashCode(this)} node=${identityHashCode(node)} isConst=${node.isConst} cacheHas=${_constInstanceCache.containsKey(node)} bucketSize=${_canonicalConstInstances.length} gen=${declarationRegistry?.generation}',
-      );
-    }
     final inConst = node.isConst || _constContextDepth > 0;
     if (node.isConst) {
       final cached = _constInstanceCache[node];
@@ -17699,9 +17882,14 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                       '',
                 );
               }
+              recordWrittenCollectionTypeArguments(
+                nativeObject,
+                evaluatedTypeArguments ?? const [],
+              );
               final bridgedInstance = BridgedInstance(
                 bridgedClass,
                 nativeObject,
+                typeArguments: evaluatedTypeArguments ?? const [],
               );
               if (Logger.isDebug) {
                 Logger.debug(
@@ -17758,6 +17946,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
               if (nativeObject is Future || nativeObject is Stream) {
                 return nativeObject;
               }
+              recordWrittenCollectionTypeArguments(
+                nativeObject,
+                evaluatedTypeArguments ?? const [],
+              );
               return BridgedInstance(
                 bridgedClass,
                 nativeObject,
@@ -17804,8 +17996,20 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           return nativeObject;
         }
 
-        // Wrap the native object in BridgedInstance
-        final bridgedInstance = BridgedInstance(bridgedClass, nativeObject);
+        // Wrap the native object in BridgedInstance. Record the written
+        // type arguments on collections (List<B>.empty() and friends):
+        // the host collection itself is erased, and without the record
+        // nothing downstream — `runtimeType`, written element checks, a
+        // reloaded field's declared-type check — can recover `List<B>`.
+        recordWrittenCollectionTypeArguments(
+          nativeObject,
+          evaluatedTypeArguments ?? const [],
+        );
+        final bridgedInstance = BridgedInstance(
+          bridgedClass,
+          nativeObject,
+          typeArguments: evaluatedTypeArguments ?? const [],
+        );
         if (Logger.isDebug) {
           Logger.debug(
             "[InstanceCreation]   Successfully created BridgedInstance wrapping native object: \${nativeObject.runtimeType}",
@@ -18265,7 +18469,23 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           "Constructor '$constructorLookupName' not found for class '$className'.",
         );
       }
-      // Return the constructor function itself as the tear-off value
+      // Return the constructor function itself as the tear-off value,
+      // instantiated with the written type arguments when generic
+      // (`Check<int>.new`).
+      final typeArgNodes = typeNode.typeArguments?.arguments;
+      if (typeArgNodes != null && typeArgNodes.isNotEmpty) {
+        return InstantiatedCallable(
+          constructorFunction,
+          <RuntimeType>[
+            for (final argNode in typeArgNodes)
+              _resolveTypeAnnotationWithEnvironment(
+                argNode,
+                environment,
+                preserveTypeArguments: true,
+              ),
+          ],
+        );
+      }
       return constructorFunction;
     } else if (classValue is BridgedClass) {
       // Find the adapter (just to check existence)

@@ -2174,6 +2174,34 @@ class InterpretedInstance implements RuntimeValue {
     return _diagnosticString;
   }
 
+  /// The VM's default `Object.toString()` spelling for this instance:
+  /// `Instance of 'B'` (generic arguments inside the quotes). This is what
+  /// a script's explicit `obj.toString()` / `super.toString()` answers when
+  /// no class in the hierarchy overrides it; the host-facing [_diagnosticString]
+  /// form above stays for internal diagnostics.
+  String get _vmDefaultString {
+    if (typeArguments != null && typeArguments!.isNotEmpty) {
+      final args = typeArguments!.map((t) => t.name).join(', ');
+      return "Instance of '${klass.name}<$args>'";
+    }
+    return "Instance of '${klass.name}'";
+  }
+
+  /// [_defaultString] with the VM spelling: a native Error/Map/Iterable
+  /// super-object that overrides `toString` still answers its own string;
+  /// one that merely inherits `Object`'s default answers this instance's
+  /// VM default, as `super.toString()` does in Dart.
+  String get _guestDefaultString {
+    final native = collectionShape(null);
+    if (native != null &&
+        (native is Error || native is Map || native is Iterable)) {
+      return _isObjectDefaultToString(native)
+          ? _vmDefaultString
+          : native.toString();
+    }
+    return _vmDefaultString;
+  }
+
   // Store a native proxy that wraps this instance (e.g., _InterpretedTickerProviderState).
   // Used by extractBridgedArg to return the proxy when the target type matches,
   // instead of creating a new delegation wrapper.
@@ -2605,8 +2633,9 @@ class InterpretedInstance implements RuntimeValue {
         return NativeFunction(
           // ghissues77: with a native shape (a collection base's receiver
           // proxy, a bridged map or iterable super-object) the shape's own
-          // string, as interpolation answers.
-          (v, positionalArgs, namedArgs, typeArgs) => _defaultString,
+          // string, as interpolation answers. A script call to `toString()`
+          // itself answers the VM default spelling (`Instance of 'B'`).
+          (v, positionalArgs, namedArgs, typeArgs) => _guestDefaultString,
           arity: 0,
           name: 'toString',
         );
@@ -2731,14 +2760,34 @@ class InterpretedInstance implements RuntimeValue {
   /// Validates that an existing field value still satisfies the field's
   /// declared type after a hot reload changed the field's type (e.g.
   /// `existing_field_changes_type_no_initializer`).
+  ///
+  /// When this instance was created under an older class object than the
+  /// one it now dispatches through (its class was republished by a reload
+  /// since creation), the full structural check runs — generic applied
+  /// types (`List<A>`), function typedefs, and subtype relations the
+  /// hierarchy change may have broken (`B` no longer extends `A`). An
+  /// instance still dispatching through its creation class version keeps
+  /// the narrower primitive check below, exactly as before.
   void _checkReloadedFieldType(
     InterpretedClass k,
     String name,
-    Object? value,
-  ) {
+    Object? value, [
+    InterpreterVisitor? visitor,
+  ]) {
     final found = _findInstanceFieldDeclaration(k, name);
     if (found == null) return;
     final typeAnnotation = found.fieldDecl.fields?.type;
+    if (typeAnnotation != null &&
+        visitor != null &&
+        !identical(_classObject, k)) {
+      final message = visitor.typeMismatchForReloadedRead(
+        typeAnnotation,
+        value,
+        found.declClass.classDefinitionEnvironment,
+      );
+      if (message != null) throw D4rtTypeError("$message of '$name'");
+      return;
+    }
     if (typeAnnotation is! SNamedType) return;
     final typeName = typeAnnotation.name?.name;
     if (typeName == null ||
@@ -2966,7 +3015,14 @@ class InterpretedInstance implements RuntimeValue {
     if (identical(_slotKlass, k)) {
       final slot = k.fastFieldSlotOf(name);
       if (slot != null) {
-        return _slotValues![slot];
+        final slotValue = _slotValues![slot];
+        // Slots were established under the current class version, but this
+        // instance may predate a reload that changed the field's declared
+        // type — the map path below re-validates, so the slot path must too.
+        if (!identical(_classObject, k)) {
+          _checkReloadedFieldType(k, name, slotValue, visitor);
+        }
+        return slotValue;
       }
     } else if (_slotKlass != null) {
       _flushStaleFastSlots(k);
@@ -2981,27 +3037,38 @@ class InterpretedInstance implements RuntimeValue {
           k.getters.containsKey(name) &&
           !k.declaresInstanceField(name);
       if (!overridden) {
-        if (fieldValue is LateVariable) {
+        // A field REMOVED by a hot reload (this instance predates the
+        // reload, and the current class hierarchy no longer declares the
+        // field) is gone: fall through to the miss path so the read throws
+        // NoSuchMethodError instead of resurrecting the stale slot
+        // (`change_instance_format2`). Instances still dispatching through
+        // their creation class keep their fields, as before.
+        final removedByReload =
+            !identical(_classObject, k) &&
+            _findInstanceFieldDeclaration(k, name) == null;
+        if (!removedByReload) {
+          if (fieldValue is LateVariable) {
+            if (Logger.isDebug) {
+              Logger.debug(
+                "[Instance.get] Found late field '$name', accessing value...",
+              );
+            }
+            final val = fieldValue.value;
+            if (k.classCell != null && k.classCell!.version > 0) {
+              _checkReloadedFieldType(k, name, val, visitor);
+            }
+            return val;
+          }
+          if (k.classCell != null && k.classCell!.version > 0) {
+            _checkReloadedFieldType(k, name, fieldValue, visitor);
+          }
           if (Logger.isDebug) {
             Logger.debug(
-              "[Instance.get] Found late field '$name', accessing value...",
+              "[Instance.get] Found field '$name' with value: $fieldValue",
             );
           }
-          final val = fieldValue.value;
-          if (k.classCell != null && k.classCell!.version > 0) {
-            _checkReloadedFieldType(k, name, val);
-          }
-          return val;
+          return fieldValue;
         }
-        if (k.classCell != null && k.classCell!.version > 0) {
-          _checkReloadedFieldType(k, name, fieldValue);
-        }
-        if (Logger.isDebug) {
-          Logger.debug(
-            "[Instance.get] Found field '$name' with value: $fieldValue",
-          );
-        }
-        return fieldValue;
       }
     } else if (visitor != null &&
         !(k.getters.isNotEmpty &&
