@@ -1173,11 +1173,17 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     }
     if (value is Function) {
       try {
-        final resolvedType = _resolveTypeAnnotationWithEnvironment(
+        RuntimeType resolvedType = _resolveTypeAnnotationWithEnvironment(
           typeNode,
           environment,
           preserveTypeArguments: true,
         );
+        // Annotations like `VoidCallback?` resolve to a nullable wrapper;
+        // unwrap it so function values still satisfy the structural/typedef
+        // check below.
+        while (resolvedType is NullableRuntimeType) {
+          resolvedType = resolvedType.inner;
+        }
         if (resolvedType is FunctionRuntimeType ||
             (resolvedType is BridgedClass &&
                 resolvedType.nativeType == Function)) {
@@ -16406,7 +16412,14 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
               //                            `bridgedSuperclass` /
               //                            `bridgedInterfaces` chains).
               //   • null                — `is BridgedX` is false.
-              result = false;
+              //
+              // Function typedefs (`VoidCallback`, `ValueChanged`, ...) are
+              // registered as `BridgedClass(nativeType: Function)` without an
+              // `isAssignable` predicate, so accept callables here just like
+              // the `Function` bridge does.
+              result =
+                  targetType.nativeType == Function &&
+                  (expressionValue is Function || expressionValue is Callable);
               Object? nativeValue;
               if (expressionValue is BridgedInstance) {
                 if (expressionValue.bridgedClass.isSubtypeOf(targetType)) {
