@@ -197,30 +197,31 @@ jobs:
           restore-keys: |
             dn-bot-pub-${{ runner.os }}-
 
-      - name: Install DartNative SDK (optional)
+      - name: Cache dngo CLI
+        if: steps.cfg.outputs.setup_dn_sdk == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.dngo
+          key: dn-bot-dngo-${{ runner.os }}-${{ hashFiles('install.sh', 'version.json') }}
+          restore-keys: |
+            dn-bot-dngo-${{ runner.os }}-
+
+      - name: Restore / install dn, dngo, and pub cache (optional)
         if: steps.cfg.outputs.setup_dn_sdk == 'true'
         env:
-          CACHE_HIT: ${{ steps.cache-dn-sdk.outputs.cache-hit }}
           DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/zero/bin:$PATH"
-          if [ "$CACHE_HIT" = "true" ] && [ -x "$HOME/zero/bin/dn" ]; then
-            echo "Using cached DartNative SDK."
-          else
-            curl -fsSL --retry 3 --retry-all-errors https://cdn.dartnative.com/install.sh | sh
-          fi
-          echo "$HOME/zero/bin" >> "$GITHUB_PATH"
-
-          if [ -n "${DN_LICENSE_KEY:-}" ]; then
-            dn config --license-key "$DN_LICENSE_KEY"
-          fi
-          dn pub get
-          dn --version
+          chmod +x .github/scripts/setup_dn_env.sh
+          bash .github/scripts/setup_dn_env.sh install-dn
+          bash .github/scripts/setup_dn_env.sh install-dngo
+          export PATH="$HOME/zero/bin:$HOME/.dngo/bin:$PATH"
+          bash .github/scripts/setup_dn_env.sh pub-get
 
       - name: Install & configure OpenCode CLI
         id: opencode-cfg
         env:
+          SETUP_DN_SDK: ${{ steps.cfg.outputs.setup_dn_sdk }}
           REQUESTED_MODEL: ${{ steps.cfg.outputs.requested_model }}
           VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -279,7 +280,37 @@ jobs:
           echo "Selected OpenCode model: $model"
 
           mkdir -p .opencode
-          cat > .opencode/opencode.json <<'EOF'
+          mcp_enabled="false"
+          if [ "$SETUP_DN_SDK" = "true" ]; then
+            if bash .github/scripts/setup_dn_env.sh setup-mcp; then
+              mcp_enabled="true"
+            else
+              echo "::warning::dartnative_mcp setup failed; continuing with MCP disabled."
+            fi
+          fi
+
+          if [ "$mcp_enabled" = "true" ]; then
+            cat > .opencode/opencode.json <<EOF
+          {
+            "\$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "dartnative": {
+                "type": "local",
+                "command": ["${PWD}/.dart_tool/dartnative_mcp"],
+                "enabled": true
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+          else
+            cat > .opencode/opencode.json <<'EOF'
           {
             "$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
@@ -296,6 +327,7 @@ jobs:
             ]
           }
           EOF
+          fi
 
           python3 .github/scripts/bot_progress.py emit \
             --workflow-type task \

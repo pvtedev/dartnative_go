@@ -220,14 +220,15 @@ Remember: `dn analyze` exits non-zero on pre-existing warnings/info lints. The C
 
 Full `dart run tool/d4rtgen_ast.dart` (~3 min), full `dn analyze` (~65s), and full `dn test test/` (~2.5 min) are expensive. Follow this fast loop:
 
-1. **While iterating on a `DN-PATCH` in `tool/d4rtgen_ast.dart`**:
+1. **Use `dartnative` MCP server when available**: In CI, `dartnative_mcp` is activated and wired into OpenCode's MCP config. Prefer its live analysis server tools (`analyze_files`, `hover`, `resolve_workspace_symbol`, `dart_fix`, `dart_format`) for instant incremental diagnostics instead of spawning cold repo-wide `dn analyze`.
+2. **While iterating on a `DN-PATCH` in `tool/d4rtgen_ast.dart`**:
    - Regenerate ONLY the affected module: `dart run tool/d4rtgen_ast.dart --module <affected_module>` (or apply/test on the single failing file).
-   - Check ONLY the affected file(s) with `dn analyze lib/src/interpreter/ast/<file>.b.dart` (~5s instead of 65s).
-2. **Once all `DN-PATCH` rules are finalized**:
+   - Check ONLY the affected file(s) with `analyze_files` (MCP) or `dn analyze lib/src/interpreter/ast/<file>.b.dart` (~5s instead of 65s).
+3. **Once all `DN-PATCH` rules are finalized**:
    - Run full `dart run tool/d4rtgen_ast.dart` **ONCE** (do NOT run a second full regeneration just to verify timestamps — `tom_d4rt_generator` always updates the `// Generated:` timestamp header).
    - Run targeted tests for the specific failing suites (e.g. `dn test test/unit/supported_plugins_doc_test.dart test/playground/playground_headless_test.dart`).
-3. **In CI (`dn-release-bot.yml`)**: Do **NOT** run the entire `test/` suite inside OpenCode — the workflow's independent verification step runs `dn analyze` + `run_dn_host_tests.py test/` immediately after you finish (with an automatic repair pass if anything fails).
-4. **When running manually (outside CI)**: Run `dn analyze` (0 `error •` lines) and `python3 .github/scripts/run_dn_host_tests.py test/` once at the end.
+4. **In CI (`dn-release-bot.yml`)**: Do **NOT** run the entire `test/` suite inside OpenCode — the workflow's independent verification step runs `dn analyze` + `run_dn_host_tests.py test/` immediately after you finish (with an automatic repair pass if anything fails).
+5. **When running manually (outside CI)**: Run `dn analyze` (0 `error •` lines) and `python3 .github/scripts/run_dn_host_tests.py test/` once at the end.
 
 ---
 
@@ -241,7 +242,6 @@ The GitHub Actions workflow handles `git checkout -b`, `.patch` recovery export 
 2. Write a concise Markdown summary to `.dn_bot_pr_summary.md` containing:
    - **DartNative SDK**: old -> new version (or unchanged)
    - **Updated Plugins**: table of package, old version, new version
-   - **Newly Discovered Plugins**: any added plugins and any flagged for manual review
    - **Bridge Regeneration**: which modules were regenerated (full vs selective)
    - **Issues Fixed & Post-Fixes Added**: every `DN-PATCH` added/updated in `tool/d4rtgen_ast.dart` and any host-code/test fixes, with root cause
    - **Verification**: exact `dn analyze` and `dn test` outcomes

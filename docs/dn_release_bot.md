@@ -9,15 +9,16 @@ It uses **OpenCode CLI** guided by the [`dn-release-bridge-updater`](../.agents/
 ## How It Works
 
 1. **Pull from upstream `main`**: Syncs the fork base branch from `crazidev/dartnative_go@main` (with `upstream` push URL locked to `no_push`).
-2. **Fast Pre-check (`check_dn_updates.py`)**: Installs the latest `dn` CLI and runs [`.github/scripts/check_dn_updates.py`](../.github/scripts/check_dn_updates.py) to check:
+2. **Cached Environment Setup ([`setup_dn_env.sh`](../.github/scripts/setup_dn_env.sh))**: Restores `~/zero` (`dn` SDK), `~/.dngo` (`dngo` CLI), and `~/.pub-cache` from GitHub Actions cache, installs any missing binary, and runs `dn pub get`. Skips `dn precache --linux` completely until host tests actually need to run (and skips it altogether if already cached for the active `dn` version).
+3. **Fast Update Check (`check_dn_updates.py`)**: Checks:
    - New stable `dn` SDK releases (`dn releases`)
    - Non-workflow pin drift across `dn_plugins.lock`, `version.json`, and `pkgs/dngo_api/lib/version.dart`
    - Outdated tracked plugins (`dn pub outdated --json`)
    - If nothing changed (and `force_run` is `false`), exits early.
-3. **Deterministic Upgrade & Bridge Regen (bash — no LLM tokens)**: Runs `dn use`, `dn precache --linux`, `dn pub upgrade && dn pub get` (root + `playground/`), `tool/sync_versions.dart`, `version.json` / workflow pin / `SUPPORTED_PLUGINS.md` sync, `dart run tool/d4rtgen_ast.dart`, `dn analyze`, and `run_dn_host_tests.py test/`.
+4. **Deterministic Upgrade & Bridge Regen (bash — no LLM tokens)**: Runs `dn use`, `dn pub upgrade && dn pub get` (root + `playground/`), `tool/sync_versions.dart`, `version.json` / workflow pin / `SUPPORTED_PLUGINS.md` sync, `dart run tool/d4rtgen_ast.dart`, `dn analyze`, and (only if analyzer passes) `ensure-precache` + `run_dn_host_tests.py test/`.
    - **Fast path**: If `dn analyze` (0 errors) and all host tests pass, **skips OpenCode completely** (0 tokens, ~4–6 min total) and goes straight to `.patch` export + fork PR!
-4. **Targeted OpenCode AI Repair (only when needed)**: If analyzer or tests report errors, installs OpenCode CLI v2 and runs `opencode run` with `@dn-release-bridge-updater` to fix only the failing errors with durable `DN-PATCH` rules in `tool/d4rtgen_ast.dart`, followed by independent verification (+ 1 repair pass).
-5. **Recovery `.patch` & Fork-only PR**: Always exports `dn-release-bot-patch-<run_id>`, commits to `bot/dn-update-<suffix>`, pushes strictly to `origin` (the fork), and creates/updates a fork-only PR.
+5. **Focused OpenCode AI Bridge Repair (with `dartnative_mcp`, only when needed)**: If analyzer or tests report errors, installs OpenCode CLI v2 + [`dartnative_mcp`](https://github.com/crazidev/dartnative_mcp) (cached in `~/.pub-cache`, wired into `.opencode/opencode.json`) so OpenCode can use fast incremental `analyze_files`, `hover`, `dart_fix`, and `dn` MCP tools to fix ONLY the failing bridge/test issues with durable `DN-PATCH` rules in `tool/d4rtgen_ast.dart`, followed by independent verification (+ 1 repair pass).
+6. **Recovery `.patch` & Fork-only PR**: Always exports `dn-release-bot-patch-<run_id>`, commits to `bot/dn-update-<suffix>`, pushes strictly to `origin` (the fork), and creates/updates a fork-only PR.
 
 ---
 

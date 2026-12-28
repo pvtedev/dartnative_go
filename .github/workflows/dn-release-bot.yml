@@ -291,45 +291,39 @@ jobs:
           restore-keys: |
             dn-bot-pub-${{ runner.os }}-
 
-      - name: Install latest DartNative SDK (dn)
+      - name: Cache dngo CLI
+        if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.dngo
+          key: dn-bot-dngo-${{ runner.os }}-${{ hashFiles('install.sh', 'version.json') }}
+          restore-keys: |
+            dn-bot-dngo-${{ runner.os }}-
+
+      - name: Restore / install dn, dngo, and pub cache
         if: steps.cfg.outputs.is_resume != 'true' || steps.resume.outputs.needs_repair == 'true'
         env:
-          CACHE_HIT: ${{ steps.cache-dn-sdk.outputs.cache-hit }}
           DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
           IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
           RESUME_DN_LATEST: ${{ steps.resume.outputs.dn_latest }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/zero/bin:$PATH"
-          if [ "$CACHE_HIT" = "true" ] && [ -x "$HOME/zero/bin/dn" ]; then
-            echo "Using up-to-date cached DartNative SDK."
-          else
-            curl -fsSL --retry 3 --retry-all-errors https://cdn.dartnative.com/install.sh | sh
-          fi
-          echo "$HOME/zero/bin" >> "$GITHUB_PATH"
+          chmod +x .github/scripts/setup_dn_env.sh
+          bash .github/scripts/setup_dn_env.sh install-dn
+          bash .github/scripts/setup_dn_env.sh install-dngo
 
-          if [ -n "${DN_LICENSE_KEY:-}" ]; then
-            dn config --license-key "$DN_LICENSE_KEY"
-          else
-            echo "::warning::DN_LICENSE_KEY is not set; running with the free demo token."
+          export PATH="$HOME/zero/bin:$HOME/.dngo/bin:$PATH"
+          if [ "$IS_RESUME" = "true" ] && [ -n "${RESUME_DN_LATEST:-}" ]; then
+            dn use "$RESUME_DN_LATEST" || true
           fi
-
-          if [ "$IS_RESUME" = "true" ]; then
-            if [ -n "${RESUME_DN_LATEST:-}" ]; then
-              dn use "$RESUME_DN_LATEST" || true
-            fi
-            dn pub get
-            dn precache --linux
-          fi
+          bash .github/scripts/setup_dn_env.sh pub-get
 
           dn_ver="$(dn --version 2>&1 | grep -m1 '^DartNative ' || dn --version 2>&1 | tail -n1 || true)"
-          echo "$dn_ver"
-
           python3 .github/scripts/bot_progress.py emit \
             --step setup_sdk \
             --status done \
             --pct 15 \
-            --msg "Ready: ${dn_ver}"
+            --msg "Ready: ${dn_ver} (dn, dngo, pub cache restored)"
 
       - name: Check for new DartNative releases and tracked plugin updates
         id: check
@@ -399,14 +393,13 @@ jobs:
           if [ -n "$target_dn" ]; then
             dn use "$target_dn"
           fi
-          dn precache --linux
 
           python3 .github/scripts/bot_progress.py emit \
             --step upgrade_sdk \
             --status done \
             --pct 35 \
             --branch "$branch_name" \
-            --msg "Switched to DartNative ${target_dn} and precached Linux tester"
+            --msg "Switched to DartNative ${target_dn}"
 
           dn pub upgrade
           dn pub get
@@ -522,6 +515,7 @@ jobs:
 
           tests_ok="false"
           if [ "$analyze_ok" = "true" ]; then
+            bash .github/scripts/setup_dn_env.sh ensure-precache
             set +e
             python3 .github/scripts/run_dn_host_tests.py test/
             test_rc=$?
@@ -620,7 +614,35 @@ jobs:
           echo "Using OpenCode model: $model"
 
           mkdir -p .opencode
-          cat > .opencode/opencode.json <<'EOF'
+          mcp_enabled="false"
+          if bash .github/scripts/setup_dn_env.sh setup-mcp; then
+            mcp_enabled="true"
+          else
+            echo "::warning::dartnative_mcp setup failed; continuing with MCP disabled."
+          fi
+
+          if [ "$mcp_enabled" = "true" ]; then
+            cat > .opencode/opencode.json <<EOF
+          {
+            "\$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "dartnative": {
+                "type": "local",
+                "command": ["${PWD}/.dart_tool/dartnative_mcp"],
+                "enabled": true
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+          else
+            cat > .opencode/opencode.json <<'EOF'
           {
             "$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
@@ -637,6 +659,7 @@ jobs:
             ]
           }
           EOF
+          fi
 
       - name: Run OpenCode AI to fix bridge / analyzer / test issues
         if: >-
@@ -661,11 +684,12 @@ jobs:
           Load and follow @dn-release-bridge-updater (and references/post_fix_patterns.md).
 
           Mechanical steps are ALREADY DONE (SDK switched to ${TARGET_DN_RELEASE:-${DN_LATEST}}, \`dn pub upgrade\`, \`tool/sync_versions.dart\`, \`version.json\`, \`SUPPORTED_PLUGINS.md\`, and initial \`tool/d4rtgen_ast.dart\` have ALREADY run).
-          Inspect \`analyze.log\` and \`test.log\` (if present) in the workspace root and fix ONLY the remaining errors.
+          Your ONLY job is to inspect \`analyze.log\` and \`test.log\` (if present) in the workspace root and fix the remaining bridge / analyzer / test failures.
 
-          SPEED RULES (important — save time & tokens):
-          - Do NOT re-run \`dn use\`, \`dn pub upgrade\`, or \`tool/sync_versions.dart\`.
-          - While iterating on a \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, check ONLY the specific failing file with \`dn analyze <file>\` (~5s) and targeted \`dart run tool/d4rtgen_ast.dart --module <mod>\` instead of full repo-wide \`dn analyze\` or repeated full regenerations.
+          TOOLS & SPEED RULES (important — save time & tokens):
+          - \`dartnative\` MCP server is configured when available: prefer its \`analyze_files\`, \`hover\`, \`resolve_workspace_symbol\`, and \`dart_fix\` tools for fast incremental analysis instead of spawning cold repo-wide \`dn analyze\`.
+          - Do NOT re-run \`dn use\`, \`dn pub upgrade\`, \`dn precache\`, or \`tool/sync_versions.dart\`.
+          - While iterating on a \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, check ONLY the specific failing file (\`analyze_files\` MCP tool or \`dn analyze <file>\`) and targeted \`dart run tool/d4rtgen_ast.dart --module <mod>\` instead of repeated full regenerations.
           - Run full \`dart run tool/d4rtgen_ast.dart\` AT MOST ONCE at the end after all \`DN-PATCH\` rules are finalized (do NOT run a second full regeneration just to verify timestamps).
           - Do NOT run the full \`test/\` suite inside OpenCode — run ONLY the specific failing test file(s); the CI workflow runs the full host test suite right after you exit.
           - Emit at most 2 concise \`[DN_BOT] STEP=fix_and_postfix STATUS=done PCT=85 MSG=<brief summary>\` markers.
@@ -710,6 +734,7 @@ jobs:
             exit 1
           fi
 
+          bash .github/scripts/setup_dn_env.sh ensure-precache
           python3 .github/scripts/run_dn_host_tests.py test/
 
           python3 .github/scripts/bot_progress.py emit \
@@ -769,6 +794,7 @@ jobs:
             exit 1
           fi
 
+          bash .github/scripts/setup_dn_env.sh ensure-precache
           python3 .github/scripts/run_dn_host_tests.py test/
 
           python3 .github/scripts/bot_progress.py emit \
