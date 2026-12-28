@@ -2894,6 +2894,20 @@ class Environment {
     if (value is InterpretedFunction) {
       return value.callableRuntimeType;
     }
+    // A host (native) closure — e.g. the `VoidCallback` a bridged
+    // `effect(...)` returns. Its host runtime type (`() => void`) has no
+    // bridge, so the lookup below answered null ("couldn't determine") and
+    // every subtype-based check that does not treat null as a pass refused
+    // it: `closure is VoidCallback`, `closure is void Function()?`, and (on
+    // the conformance branch) assignment through `checkAssignmentType` all
+    // failed for a value Dart accepts. A native closure's signature cannot
+    // be recovered from the host object, so it takes the existing untyped
+    // function type — the same "matches any function type" answer an
+    // unresolved interpreted callable gets, and the arity-blind acceptance
+    // GEN-125 already applies to bridged function typedefs.
+    if (value is Function) {
+      return FunctionRuntimeType.untyped();
+    }
     // DFUB5: derive a structural record type from the record's live field
     // values so `is RecordType` and record return-type validation see the real
     // shape (positional arity + named keys + per-field types).
