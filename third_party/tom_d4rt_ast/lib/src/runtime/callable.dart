@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' as io;
 import 'package:tom_d4rt_ast/runtime.dart';
 
 import 'call_stack.dart';
@@ -800,6 +799,50 @@ class InterpretedFunction implements Callable {
     }
   }
 
+  static bool _runtimeTypeMentionsTypeParameter(RuntimeType type) {
+    if (type is TypeParameter) return true;
+    if (type is NullableRuntimeType) {
+      return _runtimeTypeMentionsTypeParameter(type.inner);
+    }
+    if (type is AppliedRuntimeType) {
+      if (_runtimeTypeMentionsTypeParameter(type.baseType)) return true;
+      return type.typeArguments.any(_runtimeTypeMentionsTypeParameter);
+    }
+    if (type is FutureOrRuntimeType) {
+      return _runtimeTypeMentionsTypeParameter(type.inner);
+    }
+    if (type is FunctionRuntimeType) {
+      if (_runtimeTypeMentionsTypeParameter(type.returnType)) return true;
+      if (type.positionalParameterTypes.any(
+        _runtimeTypeMentionsTypeParameter,
+      )) {
+        return true;
+      }
+      if (type.optionalPositionalParameterTypes.any(
+        _runtimeTypeMentionsTypeParameter,
+      )) {
+        return true;
+      }
+      if (type.namedParameterTypes.values.any(
+        _runtimeTypeMentionsTypeParameter,
+      )) {
+        return true;
+      }
+      return type.typeParameterBounds.any(
+        (b) => b != null && _runtimeTypeMentionsTypeParameter(b),
+      );
+    }
+    if (type is RecordRuntimeType) {
+      if (type.positionalFieldTypes.any(_runtimeTypeMentionsTypeParameter)) {
+        return true;
+      }
+      return type.namedFieldTypes.values.any(
+        _runtimeTypeMentionsTypeParameter,
+      );
+    }
+    return false;
+  }
+
   /// The value to bind to [paramName], after checking it against the declared
   /// type of [param]. Picks the annotation off whichever parameter shape this
   /// is and defers to [checkBindingType], which owns the check itself.
@@ -844,13 +887,17 @@ class InterpretedFunction implements Callable {
           "type 'Null' is not a subtype of type '${declared.name}' of '$paramName'",
         );
       }
+      // An unresolved generic type parameter in the declared signature (e.g.
+      // `IntFunc f(T x)` before call-site inference binds `T`) cannot be
+      // checked reliably; keep the permissive legacy behaviour there.
+      if (_runtimeTypeMentionsTypeParameter(declared)) return value;
       final valueType = env.getRuntimeType(value);
-      if (valueType != null &&
+      if (valueType == null ||
           valueType.isSubtypeOf(declared, value: value)) {
         return value;
       }
       throw D4rtTypeError(
-        "type '${valueType?.name ?? value.runtimeType}' is not a subtype of type '${declared.name}' of '$paramName'",
+        "type '${valueType.name}' is not a subtype of type '${declared.name}' of '$paramName'",
       );
     }
     return checkBindingType(env, param.type, value, describedAs: paramName);
@@ -951,7 +998,6 @@ class InterpretedFunction implements Callable {
     STypeAnnotation? typeNode, {
     String? describedAs,
   }) {
-    io.stderr.writeln('DBG resolveBinding ${typeNode.runtimeType} described=$describedAs nullable=${typeNode?.isNullable}');
     // An unannotated binding admits anything.
     if (typeNode == null) return null;
     // DFIN5 (dguc8): a RECORD annotation is checked structurally. A record's
@@ -8836,6 +8882,21 @@ class ResolvedBinding {
     return value;
   }
 
+  /// Whether [value] (whose runtime type is [valueType]) inhabits the
+  /// declared type, modelling `FutureOr<T>` as the union of `T` and futures.
+  bool _declaredAcceptsValue(RuntimeType valueType, Object? value) {
+    var declared = _declaredType;
+    while (declared is NullableRuntimeType) {
+      if (value == null) return true;
+      declared = declared.inner;
+    }
+    if (declared is FutureOrRuntimeType) {
+      return futureOrAcceptsValue(value, valueType, declared.inner) ||
+          valueType.isSubtypeOf(NullableRuntimeType(declared), value: value);
+    }
+    return valueType.isSubtypeOf(_declaredType, value: value);
+  }
+
   /// The value to bind — [value] unchanged, or its `double` widening — or
   /// throws [D4rtTypeError] when [value] cannot inhabit the declared type.
   Object? bind(Environment env, Object? value) {
@@ -8930,7 +8991,7 @@ class ResolvedBinding {
     }
     if (valueType == null || valueType is TypeParameter) return value;
 
-    if (valueType.isSubtypeOf(_declaredType, value: value)) {
+    if (_declaredAcceptsValue(valueType, value)) {
       return _checkTypeArguments(env, value);
     }
 
