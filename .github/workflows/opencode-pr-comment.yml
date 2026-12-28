@@ -1,0 +1,578 @@
+name: OpenCode PR Comment Bot
+
+# Triggered when an OWNER / MEMBER / COLLABORATOR comments on a Pull Request
+# (conversation comment OR inline code-review comment) starting with `/opencode` or `@opencode`.
+#
+# Examples:
+#   /opencode fix the failing hot_reload test and refresh baseline.json
+#   /opencode model=opencode/muse-ember-1.1-free refactor this helper
+#   /opencode dn=true timeout=45 regenerate the broken camera bridge and add a DN-PATCH
+#
+# Inline options (all optional, placed right after `/opencode`):
+#   model=<provider/model>   Override OpenCode model (default: free DeepSeek / auto)
+#   timeout=<15|30|45|60>    Minutes budget (default: 30)
+#   dn=<true|false>          Force-enable or disable DartNative SDK + dartnative_mcp setup
+#   dart=<true|false>        Force-enable or disable Dart SDK + conformance cache setup
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: opencode-pr-comment-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  pr-comment-task:
+    name: OpenCode PR Comment (#${{ github.event.issue.number || github.event.pull_request.number }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    if: >-
+      (
+        (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+        github.event_name == 'pull_request_review_comment'
+      ) &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      (
+        startsWith(github.event.comment.body, '/opencode') ||
+        startsWith(github.event.comment.body, '/OpenCode') ||
+        startsWith(github.event.comment.body, '@opencode') ||
+        startsWith(github.event.comment.body, '@OpenCode')
+      )
+    env:
+      DN_SDK_URL: https://cdn.dartnative.com/dn_infra/sdk/latest/dn-sdk.tar.gz
+      GH_REPO: ${{ github.repository }}
+      DN_BOT_DISABLE_STATUS: "true"
+
+    steps:
+      - name: Acknowledge comment & parse PR metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REVIEW_PATH: ${{ github.event.comment.path || '' }}
+          REVIEW_LINE: ${{ github.event.comment.line || github.event.comment.original_line || '' }}
+          REVIEW_HUNK: ${{ github.event.comment.diff_hunk || '' }}
+        run: |
+          set -euo pipefail
+
+          # React immediately with 👀 so the user knows the bot picked up the comment.
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
+            react_endpoint="repos/${GITHUB_REPOSITORY}/pulls/comments/${COMMENT_ID}/reactions"
+          else
+            react_endpoint="repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions"
+          fi
+          gh api -X POST "$react_endpoint" -f content=eyes >/dev/null 2>&1 || true
+
+          # Fetch full PR metadata & changed files list
+          pr_json="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --json number,title,body,headRefName,baseRefName,headRepository,state,files)"
+
+          head_ref="$(echo "$pr_json" | jq -r '.headRefName')"
+          base_ref="$(echo "$pr_json" | jq -r '.baseRefName')"
+          pr_title="$(echo "$pr_json" | jq -r '.title')"
+          pr_state="$(echo "$pr_json" | jq -r '.state')"
+          head_repo="$(echo "$pr_json" | jq -r '.headRepository.nameWithOwner // ""')"
+
+          if [ "$pr_state" != "OPEN" ]; then
+            echo "::error::PR #${PR_NUMBER} is ${pr_state}; refusing to push to a non-open PR."
+            exit 1
+          fi
+
+          # Save PR body & changed files to /tmp for the prompt
+          echo "$pr_json" | jq -r '.body // ""' > /tmp/pr_body_orig.txt
+          echo "$pr_json" | jq -r '.files[].path' > /tmp/pr_changed_files.txt
+
+          # Parse inline options (model=..., timeout=..., dn=..., dart=...) and extract clean instruction
+          python3 - <<'PY' > /tmp/parsed_opts.env
+          import os, re, shlex
+
+          body = os.environ.get("COMMENT_BODY", "").strip()
+          # Strip leading /opencode or @opencode
+          rest = re.sub(r"^[/ @]?opencode\b", "", body, count=1, flags=re.IGNORECASE).strip()
+
+          opts = {"model": "auto", "timeout": "30", "dn": "auto", "dart": "auto"}
+          # Consume leading key=value tokens
+          while True:
+              m = re.match(r"^(model|timeout|dn|dart)=([^\s]+)\s*", rest, flags=re.IGNORECASE)
+              if not m:
+                  break
+              opts[m.group(1).lower()] = m.group(2)
+              rest = rest[m.end():].lstrip()
+
+          if not rest:
+              rest = "Inspect the PR diff and failing checks, fix any issues, and complete the PR cleanly."
+
+          # Auto-detect whether Dart SDK or dn SDK is needed based on changed files
+          changed = open("/tmp/pr_changed_files.txt", encoding="utf-8").read().splitlines()
+          touches_conformance = any(
+              p.startswith("tool/dart_conformance/") or p.startswith("third_party/tom_d4rt_ast/")
+              for p in changed
+          )
+          touches_dn = any(
+              p.startswith("lib/") or p.startswith("test/") or p in ("pubspec.yaml", "dn_plugins.lock", "tool/d4rtgen_ast.dart")
+              for p in changed
+          )
+
+          need_dart = opts["dart"]
+          if need_dart == "auto":
+              need_dart = "true" if touches_conformance else "false"
+          need_dn = opts["dn"]
+          if need_dn == "auto":
+              need_dn = "true" if (touches_dn and not touches_conformance) else "false"
+
+          timeout_min = int(opts["timeout"]) if opts["timeout"].isdigit() else 30
+          timeout_min = max(10, min(55, timeout_min))
+          max_runtime_sec = max(300, (timeout_min - 5) * 60)
+
+          with open("/tmp/user_instruction.txt", "w", encoding="utf-8") as fh:
+              fh.write(rest + "\n")
+
+          for k, v in [
+              ("REQUESTED_MODEL", opts["model"]),
+              ("TIMEOUT_MIN", str(timeout_min)),
+              ("MAX_RUNTIME_SEC", str(max_runtime_sec)),
+              ("NEED_DART", need_dart),
+              ("NEED_DN", need_dn),
+          ]:
+              print(f"{k}={shlex.quote(v)}")
+          PY
+
+          # shellcheck disable=SC1091
+          source /tmp/parsed_opts.env
+
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "head_ref=$head_ref" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "pr_title=$pr_title" >> "$GITHUB_OUTPUT"
+          echo "react_endpoint=$react_endpoint" >> "$GITHUB_OUTPUT"
+          echo "requested_model=$REQUESTED_MODEL" >> "$GITHUB_OUTPUT"
+          echo "timeout_min=$TIMEOUT_MIN" >> "$GITHUB_OUTPUT"
+          echo "max_runtime_sec=$MAX_RUNTIME_SEC" >> "$GITHUB_OUTPUT"
+          echo "need_dart=$NEED_DART" >> "$GITHUB_OUTPUT"
+          echo "need_dn=$NEED_DN" >> "$GITHUB_OUTPUT"
+
+          echo "PR #${PR_NUMBER}: ${pr_title}"
+          echo "Branch:   ${head_ref} -> ${base_ref} (repo: ${head_repo:-$GITHUB_REPOSITORY})"
+          echo "Author:   @${COMMENT_AUTHOR}"
+          echo "Model:    ${REQUESTED_MODEL} | Timeout: ${TIMEOUT_MIN}m (${MAX_RUNTIME_SEC}s)"
+          echo "Tooling:  need_dart=${NEED_DART}, need_dn=${NEED_DN}"
+          echo "Task:     $(cat /tmp/user_instruction.txt)"
+
+      - name: Check out PR head branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.head_ref }}
+          fetch-depth: 0
+          token: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Bootstrap bot helper scripts & git identity
+        id: init
+        env:
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          git config user.name "opencode-pr-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          base_sha="$(git rev-parse HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+          # Load helper scripts from workspace or origin/main into /tmp/dn-bot-scripts
+          mkdir -p /tmp/dn-bot-scripts
+          git fetch origin main --depth=1 >/dev/null 2>&1 || true
+          git fetch origin "$BASE_REF" --depth=1 >/dev/null 2>&1 || true
+          for script in opencode_ci.sh setup_dn_env.sh patch_resume.py conformance_triage.py; do
+            if [ -f ".github/scripts/${script}" ]; then
+              cp ".github/scripts/${script}" "/tmp/dn-bot-scripts/${script}"
+            else
+              git show "origin/main:.github/scripts/${script}" > "/tmp/dn-bot-scripts/${script}" 2>/dev/null || true
+            fi
+            [ -f "/tmp/dn-bot-scripts/${script}" ] && chmod +x "/tmp/dn-bot-scripts/${script}"
+          done
+
+          # Make skills from origin/main available ephemerally if not on this PR branch
+          for skill in dart-conformance-fixer dn-release-bridge-updater; do
+            if [ ! -f ".agents/skills/${skill}/SKILL.md" ]; then
+              mkdir -p ".opencode/skills/${skill}"
+              git show "origin/main:.agents/skills/${skill}/SKILL.md" > ".opencode/skills/${skill}/SKILL.md" 2>/dev/null || true
+            fi
+          done
+
+      # --- Optional Dart SDK + Conformance Cache (when PR touches conformance/interpreter) ---
+      - name: Set up Dart SDK (for conformance/interpreter PRs)
+        if: steps.meta.outputs.need_dart == 'true'
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Cache Dart conformance pub packages
+        if: steps.meta.outputs.need_dart == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: dart-conformance-pub-${{ runner.os }}-${{ hashFiles('tool/dart_conformance/pubspec.yaml', 'tool/dart_conformance/pubspec.lock') }}
+          restore-keys: |
+            dart-conformance-pub-${{ runner.os }}-
+
+      - name: Cache pinned dart-lang/sdk test checkout
+        if: steps.meta.outputs.need_dart == 'true'
+        uses: actions/cache@v4
+        with:
+          path: tool/dart_conformance/.sdk_cache
+          key: dart-sdk-tests-${{ hashFiles('tool/dart_conformance/sdk_pin.json') }}
+
+      - name: Prepare conformance dependencies (if needed)
+        if: steps.meta.outputs.need_dart == 'true'
+        working-directory: tool/dart_conformance
+        run: |
+          set -euo pipefail
+          dart pub get
+          if [ ! -d ".sdk_cache/tests/language" ] || [ ! -d ".sdk_cache/tests/hot_reload" ]; then
+            dart run bin/sync_sdk_tests.dart
+          fi
+
+      # --- Optional DartNative SDK + dngo + pub cache (when PR touches app/bridges/dn=true) ---
+      - name: Resolve DartNative SDK cache key
+        id: cache-inputs
+        if: steps.meta.outputs.need_dn == 'true'
+        run: |
+          set -euo pipefail
+          sdk_sha="$(curl -fsSL --retry 3 --retry-all-errors "$DN_SDK_URL.sha256" | cut -d' ' -f1)"
+          echo "sdk=$sdk_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache DartNative SDK
+        if: steps.meta.outputs.need_dn == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/zero
+          key: dn-bot-sdk-${{ runner.os }}-${{ steps.cache-inputs.outputs.sdk }}
+          restore-keys: |
+            dn-bot-sdk-${{ runner.os }}-
+
+      - name: Cache pub packages (dn)
+        if: steps.meta.outputs.need_dn == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: dn-bot-pub-${{ runner.os }}-${{ hashFiles('pubspec.yaml', 'pubspec.lock', 'dn_plugins.lock') }}
+          restore-keys: |
+            dn-bot-pub-${{ runner.os }}-
+
+      - name: Cache dngo CLI
+        if: steps.meta.outputs.need_dn == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.dngo
+          key: dn-bot-dngo-${{ runner.os }}-${{ hashFiles('install.sh', 'version.json') }}
+          restore-keys: |
+            dn-bot-dngo-${{ runner.os }}-
+
+      - name: Restore / install dn, dngo, and pub cache
+        if: steps.meta.outputs.need_dn == 'true'
+        env:
+          DN_LICENSE_KEY: ${{ secrets.DN_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          bash /tmp/dn-bot-scripts/setup_dn_env.sh install-dn
+          bash /tmp/dn-bot-scripts/setup_dn_env.sh install-dngo
+          export PATH="$HOME/zero/bin:$HOME/.dngo/bin:$PATH"
+          bash /tmp/dn-bot-scripts/setup_dn_env.sh pub-get
+
+      - name: Install & configure OpenCode 2 CLI + remote pairing
+        id: opencode-cfg
+        env:
+          NEED_DN: ${{ steps.meta.outputs.need_dn }}
+          REQUESTED_MODEL: ${{ steps.meta.outputs.requested_model }}
+          VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          bash /tmp/dn-bot-scripts/opencode_ci.sh install
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
+
+          available_opencode="$(opencode models opencode 2>/dev/null || true)"
+          pick_first_match() {
+            local pattern="$1"
+            echo "$available_opencode" | grep -iE "$pattern" | head -n1 | awk '{print $1}' || true
+          }
+          free_deepseek="$(pick_first_match '^opencode/deepseek.*free')"
+          free_deepseek="${free_deepseek:-opencode/deepseek-v4.1-flash-free}"
+          free_muse="$(pick_first_match '^opencode/muse.*free')"
+          free_muse="${free_muse:-opencode/muse-ember-1.1-free}"
+          free_big_pickle="$(pick_first_match '^opencode/big-pickle$')"
+          free_big_pickle="${free_big_pickle:-opencode/big-pickle}"
+
+          model="$REQUESTED_MODEL"
+          fallbacks=""
+          if [ "$model" = "auto" ] || [ -z "$model" ]; then
+            if [ -n "${VAR_MODEL:-}" ]; then
+              model="$VAR_MODEL"
+            elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+              model="anthropic/claude-sonnet-4-5"
+            elif [ -n "${OPENAI_API_KEY:-}" ]; then
+              model="openai/gpt-5"
+            elif [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_GENERATIVE_AI_API_KEY:-}" ]; then
+              model="google/gemini-2.5-pro"
+            elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+              model="openrouter/anthropic/claude-sonnet-4-5"
+            else
+              model="$free_deepseek"
+              fallbacks="${free_muse},${free_big_pickle}"
+            fi
+          elif [[ "$model" == opencode/* ]]; then
+            fallbacks="${free_muse},${free_big_pickle}"
+          fi
+
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "fallbacks=$fallbacks" >> "$GITHUB_OUTPUT"
+          echo "Selected OpenCode model: $model"
+
+          mkdir -p .opencode
+          mcp_enabled="false"
+          if [ "$NEED_DN" = "true" ]; then
+            if bash /tmp/dn-bot-scripts/setup_dn_env.sh setup-mcp; then
+              mcp_enabled="true"
+            else
+              echo "::warning::dartnative_mcp setup failed; continuing with MCP disabled."
+            fi
+          fi
+
+          if [ "$mcp_enabled" = "true" ]; then
+            cat > .opencode/opencode.json <<EOF
+          {
+            "\$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "servers": {
+                "dartnative": {
+                  "type": "local",
+                  "command": ["${PWD}/.dart_tool/dartnative_mcp"],
+                  "enabled": true
+                }
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+          else
+            cat > .opencode/opencode.json <<'EOF'
+          {
+            "$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "servers": {
+                "dartnative": {
+                  "enabled": false
+                }
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+          fi
+
+          bash /tmp/dn-bot-scripts/opencode_ci.sh pair-remote
+
+      - name: Run OpenCode 2 on PR branch (live terminal output + snapshots)
+        id: run-ai
+        continue-on-error: true
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          PR_TITLE: ${{ steps.meta.outputs.pr_title }}
+          HEAD_REF: ${{ steps.meta.outputs.head_ref }}
+          BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+          REVIEW_PATH: ${{ github.event.comment.path || '' }}
+          REVIEW_LINE: ${{ github.event.comment.line || github.event.comment.original_line || '' }}
+          REVIEW_HUNK: ${{ github.event.comment.diff_hunk || '' }}
+          MAX_RUNTIME_SEC: ${{ steps.meta.outputs.max_runtime_sec }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          instruction="$(cat /tmp/user_instruction.txt)"
+          changed_files="$(head -n 60 /tmp/pr_changed_files.txt || true)"
+          pr_body_snippet="$(head -n 60 /tmp/pr_body_orig.txt || true)"
+
+          {
+            echo "You are working directly on Pull Request #${PR_NUMBER} (${PR_TITLE}) on branch \`${HEAD_REF}\` (base: \`${BASE_REF}\`)."
+            echo ""
+            echo "## Request from @${COMMENT_AUTHOR}"
+            echo "${instruction}"
+            echo ""
+            if [ -n "$REVIEW_PATH" ]; then
+              echo "## Inline Review Context"
+              echo "- **File:** \`${REVIEW_PATH}\`${REVIEW_LINE:+ (line ${REVIEW_LINE})}"
+              if [ -n "$REVIEW_HUNK" ]; then
+                echo '```diff'
+                echo "${REVIEW_HUNK}"
+                echo '```'
+              fi
+              echo ""
+            fi
+            echo "## Files Already Changed in This PR"
+            echo '```text'
+            echo "${changed_files}"
+            echo '```'
+            echo ""
+            if [ -n "$pr_body_snippet" ]; then
+              echo "## PR Description (excerpt)"
+              echo "${pr_body_snippet}"
+              echo ""
+            fi
+            echo "## Rules"
+            echo "1. Complete the request cleanly on top of the existing PR changes and verify with targeted analyzer/tests."
+            echo "2. Write a concise Markdown reply summarizing what you changed and verified to \`.dn_bot_pr_summary.md\`."
+            echo "3. Do NOT edit \`opencode.json\`, do NOT run \`git push\`, and do NOT create/close PRs — the workflow commits & pushes straight back to \`${HEAD_REF}\` and replies to PR #${PR_NUMBER}."
+          } > .dn_bot_prompt.txt
+
+          bash /tmp/dn-bot-scripts/opencode_ci.sh run-direct \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_prompt.txt \
+            --max-runtime "$MAX_RUNTIME_SEC" \
+            --snapshot-interval 600 \
+            --snapshot-branch "$HEAD_REF"
+
+      - name: Clean up ephemeral files & export recovery .patch
+        id: export-patch
+        if: always()
+        env:
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          HEAD_REF: ${{ steps.meta.outputs.head_ref }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          AI_OUTCOME: ${{ steps.run-ai.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dn-bot-patch
+          if [ -f .dn_bot_pr_summary.md ]; then
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-pr-summary.md
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-patch/pr_summary.md
+          fi
+
+          rm -rf .opencode
+          rm -f opencode*.log opencode*.jsonl .dn_bot_pr_summary.md .dn_bot_prompt.txt
+
+          verify_flag=()
+          [ "$AI_OUTCOME" = "success" ] && verify_flag=(--verify-passed)
+
+          python3 /tmp/dn-bot-scripts/patch_resume.py export \
+            --out-dir /tmp/dn-bot-patch \
+            --base-sha "$BASE_SHA" \
+            --bot-branch "$HEAD_REF" \
+            --summary-line "PR #${PR_NUMBER} follow-up" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${verify_flag[@]}"
+
+      - name: Commit, push to PR branch & reply on PR
+        id: publish
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          HEAD_REF: ${{ steps.meta.outputs.head_ref }}
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          REACT_ENDPOINT: ${{ steps.meta.outputs.react_endpoint }}
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          AI_OUTCOME: ${{ steps.run-ai.outcome }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git reset -- .opencode opencode*.log opencode*.jsonl .dn_bot_* 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              if [ "$AI_OUTCOME" = "success" ]; then
+                git commit -m "chore(pr-${PR_NUMBER}): apply requested OpenCode changes"
+              else
+                git commit -m "wip(pr-${PR_NUMBER}): partial OpenCode changes (run ${GITHUB_RUN_ID})"
+              fi
+            fi
+          fi
+
+          ahead="$(git rev-list --count "${BASE_SHA}..HEAD" 2>/dev/null || echo 0)"
+          head_short="$(git rev-parse --short HEAD)"
+          pushed="false"
+
+          if [ "$ahead" -gt 0 ]; then
+            if git push origin "HEAD:${HEAD_REF}"; then
+              pushed="true"
+            else
+              echo "::warning::git push failed (possibly workflow file change without workflows permission); saved in recovery .patch."
+            fi
+          fi
+
+          # Build concise reply comment on the PR
+          {
+            if [ "$AI_OUTCOME" = "success" ] && [ "$pushed" = "true" ]; then
+              echo "Done! Pushed **${ahead}** commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`) using \`${OPENCODE_MODEL}\`."
+            elif [ "$AI_OUTCOME" = "success" ] && [ "$ahead" -eq 0 ]; then
+              echo "Finished running \`${OPENCODE_MODEL}\` on \`${HEAD_REF}\` — no file changes were needed."
+            elif [ "$pushed" = "true" ]; then
+              echo "OpenCode finished with status \`${AI_OUTCOME}\`, and pushed **${ahead}** partial commit(s) to \`${HEAD_REF}\` (HEAD: \`${head_short}\`)."
+            else
+              echo "OpenCode run finished with status \`${AI_OUTCOME}\` and could not push changes automatically. A recovery patch was saved in artifact \`opencode-pr-comment-patch-${GITHUB_RUN_ID}\`."
+            fi
+            echo ""
+            if [ -f /tmp/dn-bot-pr-summary.md ]; then
+              cat /tmp/dn-bot-pr-summary.md
+              echo ""
+            fi
+            echo "---"
+            echo "_Workflow run: ${RUN_URL}_"
+          } > /tmp/pr_reply.md
+
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file /tmp/pr_reply.md
+
+          if [ "$AI_OUTCOME" = "success" ]; then
+            gh api -X POST "$REACT_ENDPOINT" -f content=rocket >/dev/null 2>&1 || true
+          else
+            gh api -X POST "$REACT_ENDPOINT" -f content=confused >/dev/null 2>&1 || true
+          fi
+
+      - name: Upload recovery .patch bundle
+        if: always() && steps.export-patch.outputs.has_patch == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-pr-comment-patch-${{ github.run_id }}
+          path: /tmp/dn-bot-patch
+          retention-days: 30
+
+      - name: Fail job if OpenCode run failed
+        if: steps.run-ai.outcome != 'success'
+        run: |
+          echo "::error::OpenCode PR comment task exited with status ${{ steps.run-ai.outcome }}. Any partial changes were committed to ${{ steps.meta.outputs.head_ref }} and exported to opencode-pr-comment-patch-${{ github.run_id }}."
+          exit 1
