@@ -1,0 +1,803 @@
+name: Dart Conformance Fixer Bot
+
+# Runs against `feat/dart-conformance-suite` (or any chosen branch) on a fork:
+#   1. Restores cached Dart pub packages + pinned dart-lang/sdk test checkout (no dn SDK needed).
+#   2. Triages remaining failures from `tool/dart_conformance/reports/baseline.json` in <1s.
+#   3. Creates & pushes a new branch before running OpenCode AI (with periodic snapshot commits).
+#   4. OpenCode fixes the targeted conformance failures using fast 1-5s filtered runs.
+#   5. Runs an independent AOT-accelerated full conformance gate (`--check-baseline`, 0 regressions)
+#      and refreshes `reports/baseline.json` + `reports/REPORT.md` on net improvement.
+#   6. Commits remaining edits, exports a recovery `.patch`, and opens a fork-only PR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_branch:
+        description: "Base branch on this fork to branch from and open PR against"
+        required: true
+        default: "feat/dart-conformance-suite"
+        type: string
+      sync_upstream:
+        description: "Merge upstream crazidev/dartnative_go@<base_branch> before running"
+        required: false
+        default: false
+        type: boolean
+      suite:
+        description: "Conformance suite scope to target"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - language
+          - hot_reload
+      filter:
+        description: "Optional regex filter (e.g. ^language/call/ or ^hot_reload/; blank = auto-pick top failing categories)"
+        required: false
+        default: ""
+        type: string
+      max_clusters:
+        description: "Max failing categories to target per run when filter is blank (default: 2)"
+        required: false
+        default: "2"
+        type: string
+      model:
+        description: "OpenCode model (auto = free DeepSeek default, or paid key if set)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - opencode/deepseek-v4.1-flash-free
+          - opencode/muse-ember-1.1-free
+          - opencode/big-pickle
+          - anthropic/claude-sonnet-4-5
+          - openai/gpt-5
+          - google/gemini-2.5-pro
+      timeout_minutes:
+        description: "Job timeout in minutes (default: 30)"
+        required: false
+        default: "30"
+        type: choice
+        options:
+          - "15"
+          - "30"
+          - "45"
+          - "60"
+      output_mode:
+        description: "Open a PR against base_branch, or commit to the new branch only"
+        required: false
+        default: "pr"
+        type: choice
+        options:
+          - pr
+          - branch_only
+      use_aot:
+        description: "Compile run_conformance.dart to native AOT binary for faster full-suite verification"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dart-conformance-bot-${{ inputs.base_branch || 'feat/dart-conformance-suite' }}
+  cancel-in-progress: false
+
+jobs:
+  conformance-fix:
+    name: Conformance Fix (${{ inputs.suite || 'all' }} / ${{ inputs.output_mode || 'pr' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      DN_BOT_REPO: ${{ github.repository }}
+      DN_BOT_RUN_ID: ${{ github.run_id }}
+      DN_BOT_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+      DN_BOT_STATUS_BRANCH: bot/dn-status
+      UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'crazidev/dartnative_go' }}
+
+    steps:
+      - name: Resolve run configuration
+        id: cfg
+        env:
+          INPUT_BASE_BRANCH: ${{ inputs.base_branch }}
+          INPUT_SYNC_UPSTREAM: ${{ inputs.sync_upstream }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_FILTER: ${{ inputs.filter }}
+          INPUT_MAX_CLUSTERS: ${{ inputs.max_clusters }}
+          INPUT_MODEL: ${{ inputs.model }}
+          INPUT_TIMEOUT: ${{ inputs.timeout_minutes }}
+          INPUT_OUTPUT_MODE: ${{ inputs.output_mode }}
+          INPUT_USE_AOT: ${{ inputs.use_aot }}
+        run: |
+          set -euo pipefail
+          base_branch="${INPUT_BASE_BRANCH:-feat/dart-conformance-suite}"
+          timeout_min="${INPUT_TIMEOUT:-30}"
+          case "$timeout_min" in
+            15|30|45|60) ;;
+            *) timeout_min="30" ;;
+          esac
+
+          # Reserve ~8 minutes for AOT full-suite verification, repair, and PR publish.
+          if [ "$timeout_min" -le 15 ]; then
+            max_runtime_sec=480
+          else
+            max_runtime_sec=$(( (timeout_min - 8) * 60 ))
+          fi
+
+          echo "base_branch=$base_branch" >> "$GITHUB_OUTPUT"
+          echo "sync_upstream=${INPUT_SYNC_UPSTREAM:-false}" >> "$GITHUB_OUTPUT"
+          echo "suite=${INPUT_SUITE:-all}" >> "$GITHUB_OUTPUT"
+          echo "filter=${INPUT_FILTER:-}" >> "$GITHUB_OUTPUT"
+          echo "max_clusters=${INPUT_MAX_CLUSTERS:-2}" >> "$GITHUB_OUTPUT"
+          echo "requested_model=${INPUT_MODEL:-auto}" >> "$GITHUB_OUTPUT"
+          echo "timeout_min=$timeout_min" >> "$GITHUB_OUTPUT"
+          echo "max_runtime_sec=$max_runtime_sec" >> "$GITHUB_OUTPUT"
+          echo "output_mode=${INPUT_OUTPUT_MODE:-pr}" >> "$GITHUB_OUTPUT"
+          echo "use_aot=${INPUT_USE_AOT:-true}" >> "$GITHUB_OUTPUT"
+
+          echo "Base branch:     $base_branch"
+          echo "Sync upstream:   ${INPUT_SYNC_UPSTREAM:-false}"
+          echo "Suite / filter:  ${INPUT_SUITE:-all} / ${INPUT_FILTER:-<auto>}"
+          echo "Timeout:         ${timeout_min}m (OpenCode budget: ${max_runtime_sec}s)"
+          echo "Use AOT runner:  ${INPUT_USE_AOT:-true}"
+
+      - name: Check out base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.base_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Bootstrap bot helper scripts & optional upstream sync
+        id: init
+        env:
+          BASE_BRANCH: ${{ steps.cfg.outputs.base_branch }}
+          SYNC_UPSTREAM: ${{ steps.cfg.outputs.sync_upstream }}
+        run: |
+          set -euo pipefail
+          git config user.name "dart-conformance-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Load helper scripts from workspace or origin/main into /tmp/dn-bot-scripts
+          # so feat/dart-conformance-suite doesn't need bot scripts merged into it.
+          mkdir -p /tmp/dn-bot-scripts
+          git fetch origin main --depth=1 >/dev/null 2>&1 || true
+          for script in bot_progress.py patch_resume.py conformance_triage.py; do
+            if [ -f ".github/scripts/${script}" ]; then
+              cp ".github/scripts/${script}" "/tmp/dn-bot-scripts/${script}"
+            else
+              git show "origin/main:.github/scripts/${script}" > "/tmp/dn-bot-scripts/${script}"
+            fi
+            chmod +x "/tmp/dn-bot-scripts/${script}"
+          done
+
+          # Ensure dart-conformance-fixer skill is available to OpenCode (ephemeral .opencode/skills)
+          mkdir -p .opencode/skills/dart-conformance-fixer
+          if [ -f ".agents/skills/dart-conformance-fixer/SKILL.md" ]; then
+            cp ".agents/skills/dart-conformance-fixer/SKILL.md" ".opencode/skills/dart-conformance-fixer/SKILL.md"
+          else
+            git show "origin/main:.agents/skills/dart-conformance-fixer/SKILL.md" > ".opencode/skills/dart-conformance-fixer/SKILL.md"
+          fi
+
+          if [ "$SYNC_UPSTREAM" = "true" ] && [ "$UPSTREAM_REPO" != "$GITHUB_REPOSITORY" ]; then
+            upstream_url="https://github.com/${UPSTREAM_REPO}.git"
+            if git remote get-url upstream >/dev/null 2>&1; then
+              git remote set-url upstream "$upstream_url"
+            else
+              git remote add upstream "$upstream_url"
+            fi
+            git remote set-url --push upstream no_push
+            git fetch upstream "$BASE_BRANCH"
+            if ! git merge --ff-only "upstream/${BASE_BRANCH}" 2>/dev/null; then
+              git merge --no-edit "upstream/${BASE_BRANCH}"
+            fi
+          fi
+
+          base_sha="$(git rev-parse HEAD)"
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --reset \
+            --workflow-type task \
+            --step setup_env \
+            --status started \
+            --pct 5 \
+            --msg "Checked out ${BASE_BRANCH} at ${base_sha:0:7}; setting up Dart conformance environment"
+
+      - name: Set up Dart SDK
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Cache pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: dart-conformance-pub-${{ runner.os }}-${{ hashFiles('tool/dart_conformance/pubspec.yaml', 'tool/dart_conformance/pubspec.lock') }}
+          restore-keys: |
+            dart-conformance-pub-${{ runner.os }}-
+
+      - name: Cache pinned dart-lang/sdk test checkout
+        id: cache-sdk-tests
+        uses: actions/cache@v4
+        with:
+          path: tool/dart_conformance/.sdk_cache
+          key: dart-sdk-tests-${{ hashFiles('tool/dart_conformance/sdk_pin.json') }}
+
+      - name: Install conformance dependencies & sync SDK tests (if not cached)
+        working-directory: tool/dart_conformance
+        run: |
+          set -euo pipefail
+          dart pub get
+          if [ -d ".sdk_cache/tests/language" ] && [ -d ".sdk_cache/tests/hot_reload" ]; then
+            echo "Using cached dart-lang/sdk test checkout at tool/dart_conformance/.sdk_cache"
+          else
+            dart run bin/sync_sdk_tests.dart
+          fi
+
+      - name: Triage remaining conformance failures (<1s from baseline.json)
+        id: triage
+        env:
+          SUITE: ${{ steps.cfg.outputs.suite }}
+          FILTER: ${{ steps.cfg.outputs.filter }}
+          MAX_CLUSTERS: ${{ steps.cfg.outputs.max_clusters }}
+        run: |
+          set -euo pipefail
+          if [ ! -f tool/dart_conformance/reports/baseline.json ]; then
+            echo "baseline.json missing; generating initial baseline..."
+            (cd tool/dart_conformance && dart run bin/run_conformance.dart --suite all --update-baseline --report-md reports/REPORT.md)
+          fi
+
+          cp tool/dart_conformance/reports/baseline.json /tmp/baseline_before.json
+
+          python3 /tmp/dn-bot-scripts/conformance_triage.py triage \
+            --results tool/dart_conformance/reports/baseline.json \
+            --suite "$SUITE" \
+            --filter "$FILTER" \
+            --max-clusters "$MAX_CLUSTERS" \
+            --markdown-out conformance_brief.md \
+            --github-output "$GITHUB_OUTPUT"
+
+          cat conformance_brief.md >> "$GITHUB_STEP_SUMMARY"
+
+          has_failures="$(grep '^has_failures=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          target_filter="$(grep '^target_filter=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2-)"
+          matching="$(grep '^matching_failures=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+
+          if [ "$has_failures" != "true" ]; then
+            python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+              --workflow-type task \
+              --step setup_env \
+              --status done \
+              --pct 100 \
+              --run-status skipped \
+              --msg "No matching fixable conformance failures remain!"
+          else
+            python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+              --workflow-type task \
+              --step setup_env \
+              --status done \
+              --pct 12 \
+              --msg "Triaged ${matching} failures; target filter: ${target_filter}"
+          fi
+
+      - name: Install & configure OpenCode CLI
+        id: opencode-cfg
+        if: steps.triage.outputs.has_failures == 'true'
+        env:
+          REQUESTED_MODEL: ${{ steps.cfg.outputs.requested_model }}
+          VAR_MODEL: ${{ vars.OPENCODE_MODEL }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
+            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
+            npm install --global @opencode/cli
+          fi
+          if [ -d "$HOME/.opencode/bin" ]; then
+            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.opencode/bin:$PATH"
+          fi
+          opencode --version
+
+          available_opencode="$(opencode models opencode 2>/dev/null || true)"
+          pick_first_match() {
+            local pattern="$1"
+            echo "$available_opencode" | grep -iE "$pattern" | head -n1 | awk '{print $1}' || true
+          }
+          free_deepseek="$(pick_first_match '^opencode/deepseek.*free')"
+          free_deepseek="${free_deepseek:-opencode/deepseek-v4.1-flash-free}"
+          free_muse="$(pick_first_match '^opencode/muse.*free')"
+          free_muse="${free_muse:-opencode/muse-ember-1.1-free}"
+          free_big_pickle="$(pick_first_match '^opencode/big-pickle$')"
+          free_big_pickle="${free_big_pickle:-opencode/big-pickle}"
+
+          model="$REQUESTED_MODEL"
+          fallbacks=""
+          if [ "$model" = "auto" ] || [ -z "$model" ]; then
+            if [ -n "${VAR_MODEL:-}" ]; then
+              model="$VAR_MODEL"
+            elif [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+              model="anthropic/claude-sonnet-4-5"
+            elif [ -n "${OPENAI_API_KEY:-}" ]; then
+              model="openai/gpt-5"
+            elif [ -n "${GEMINI_API_KEY:-}" ] || [ -n "${GOOGLE_GENERATIVE_AI_API_KEY:-}" ]; then
+              model="google/gemini-2.5-pro"
+            elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+              model="openrouter/anthropic/claude-sonnet-4-5"
+            else
+              model="$free_deepseek"
+              fallbacks="${free_muse},${free_big_pickle}"
+            fi
+          elif [[ "$model" == opencode/* ]]; then
+            fallbacks="${free_muse},${free_big_pickle}"
+          fi
+
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+          echo "fallbacks=$fallbacks" >> "$GITHUB_OUTPUT"
+          echo "Selected OpenCode model: $model"
+
+          mkdir -p .opencode
+          cat > .opencode/opencode.json <<'EOF'
+          {
+            "$schema": "https://opencode.ai/v2/config.json",
+            "mcp": {
+              "dartnative": {
+                "enabled": false
+              }
+            },
+            "permissions": [
+              { "action": "skill", "resource": "*", "effect": "allow" }
+            ],
+            "policies": [
+              { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
+              { "action": "tool.use", "resource": "shell:gh pr *", "effect": "deny" }
+            ]
+          }
+          EOF
+
+      - name: Create & push work branch before running AI fixer
+        id: branch
+        if: steps.triage.outputs.has_failures == 'true'
+        env:
+          TARGET_SLUG: ${{ steps.triage.outputs.target_slug }}
+        run: |
+          set -euo pipefail
+          branch_name="bot/conformance-${TARGET_SLUG:-fixes}"
+          if git ls-remote --exit-code --heads origin "$branch_name" >/dev/null 2>&1; then
+            branch_name="${branch_name}-${GITHUB_RUN_ID: -5}"
+          fi
+
+          git checkout -B "$branch_name"
+          git push -u origin "$branch_name"
+          echo "branch_name=$branch_name" >> "$GITHUB_OUTPUT"
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step create_branch \
+            --status done \
+            --pct 20 \
+            --branch "$branch_name" \
+            --msg "Created & pushed branch ${branch_name}"
+
+      - name: Run OpenCode AI to fix conformance failures (with periodic snapshots)
+        id: ai
+        if: steps.triage.outputs.has_failures == 'true'
+        continue-on-error: true
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          BOT_BRANCH: ${{ steps.branch.outputs.branch_name }}
+          SUITE: ${{ steps.cfg.outputs.suite }}
+          TARGET_FILTER: ${{ steps.triage.outputs.target_filter }}
+          MAX_RUNTIME_SEC: ${{ steps.cfg.outputs.max_runtime_sec }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step run_task \
+            --status started \
+            --pct 25 \
+            --branch "$BOT_BRANCH" \
+            --msg "Running OpenCode conformance fixer on filter: ${TARGET_FILTER}"
+
+          cat > .dn_bot_prompt.txt <<EOF
+          Load and follow @dart-conformance-fixer.
+
+          Read \`conformance_brief.md\` in the workspace root. It contains the current Dart SDK conformance baseline, the target \`--filter "${TARGET_FILTER}"\` (suite: \`${SUITE}\`), failing test IDs, error signatures, and exact \`.sdk_cache/tests/...\` file paths.
+
+          GOAL:
+          - Diagnose and fix as many real interpreter / AST-converter root causes as possible for the targeted failure cluster(s) in \`third_party/tom_d4rt_ast/\` and/or \`tool/dart_conformance/lib/src/ast_converter.dart\`.
+          - Maintain ZERO regressions on existing passing tests.
+
+          SPEED & QUALITY RULES:
+          - Iterate ONLY with targeted filtered runs (\`cd tool/dart_conformance && dart run bin/run_conformance.dart --suite ${SUITE} --filter "${TARGET_FILTER}" -v\`, ~1-5s) and targeted \`dart analyze <edited_file.dart>\`.
+          - Use \`--diff failures\` on narrow filters if you need to cross-check exact Dart VM behavior.
+          - Run \`(cd tool/dart_conformance && dart test test/conformance_harness_test.dart)\` (~2s) to ensure harness self-tests stay green.
+          - Do NOT run the full 3,908-test \`--suite all\` inside OpenCode — the CI workflow runs the AOT-accelerated full suite and refreshes \`baseline.json\` / \`REPORT.md\` right after you exit.
+          - NEVER weaken tests or shims, NEVER edit \`.sdk_cache/\`, and NEVER edit \`opencode.json\`, commit, push, or create a PR.
+          - Write a concise Markdown summary of your root-cause fixes to \`.dn_bot_pr_summary.md\`.
+          EOF
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py run-opencode \
+            --workflow-type task \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_prompt.txt \
+            --log opencode.log \
+            --events-log opencode.events.jsonl \
+            --idle-timeout 600 \
+            --max-runtime "$MAX_RUNTIME_SEC" \
+            --publish-interval 45 \
+            --snapshot-interval 600 \
+            --snapshot-branch "$BOT_BRANCH"
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step run_task \
+            --status done \
+            --pct 75 \
+            --branch "$BOT_BRANCH" \
+            --msg "OpenCode finished conformance repair pass"
+
+      - name: Independent full AOT conformance verification & baseline refresh (pass 1)
+        id: verify1
+        if: steps.triage.outputs.has_failures == 'true'
+        continue-on-error: true
+        env:
+          USE_AOT: ${{ steps.cfg.outputs.use_aot }}
+        run: |
+          set -euo pipefail
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step verify_task \
+            --status started \
+            --pct 80 \
+            --msg "Running analyzer, harness tests, and full AOT conformance suite"
+
+          # 1. Static analysis on interpreter & conformance harness
+          dart analyze third_party/tom_d4rt_ast/lib > analyze_ast.log 2>&1 || {
+            cat analyze_ast.log
+            grep -q "error •" analyze_ast.log && exit 1
+          }
+          (cd tool/dart_conformance && dart analyze)
+
+          # 2. Harness self-tests (~2s)
+          (cd tool/dart_conformance && dart test test/conformance_harness_test.dart)
+
+          # 3. Full conformance suite (AOT-compiled for maximum speed when enabled)
+          cd tool/dart_conformance
+          runner_cmd=(dart run bin/run_conformance.dart)
+          if [ "$USE_AOT" = "true" ]; then
+            if dart compile exe bin/run_conformance.dart -o /tmp/run_conformance 2>/tmp/aot_compile.log; then
+              echo "Compiled native AOT conformance runner at /tmp/run_conformance"
+              runner_cmd=(/tmp/run_conformance)
+            else
+              echo "::warning::AOT compile failed; falling back to dart run."
+              cat /tmp/aot_compile.log || true
+            fi
+          fi
+
+          # Restore pre-run baseline so --check-baseline compares strictly against pre-PR baseline
+          cp /tmp/baseline_before.json reports/baseline.json
+
+          set +e
+          "${runner_cmd[@]}" \
+            --suite all \
+            --concurrency "$(nproc)" \
+            --check-baseline \
+            --report-md reports/CI_REPORT.md \
+            --report-json reports/ci_results.json \
+            2>&1 | tee /tmp/conformance_verify.log
+          check_rc=$?
+          set -e
+
+          cd "$GITHUB_WORKSPACE"
+          python3 /tmp/dn-bot-scripts/conformance_triage.py compare \
+            --before /tmp/baseline_before.json \
+            --after tool/dart_conformance/reports/ci_results.json \
+            --markdown-out /tmp/conformance_delta.md \
+            --github-output "$GITHUB_OUTPUT"
+
+          cat /tmp/conformance_delta.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$check_rc" -ne 0 ]; then
+            echo "::error::Conformance verification failed (regressions detected or runner error)."
+            exit 1
+          fi
+
+          # Refresh baseline.json & REPORT.md if we achieved net improvements with 0 regressions!
+          improvements="$(grep '^improvements_count=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          if [ "${improvements:-0}" -gt 0 ]; then
+            cp tool/dart_conformance/reports/ci_results.json tool/dart_conformance/reports/baseline.json
+            cp tool/dart_conformance/reports/CI_REPORT.md tool/dart_conformance/reports/REPORT.md
+            echo "Refreshed reports/baseline.json and reports/REPORT.md (+${improvements} newly passing tests!)"
+          fi
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step verify_task \
+            --status done \
+            --pct 90 \
+            --msg "Full conformance suite green (+${improvements:-0} improvements, 0 regressions)"
+
+      - name: Run OpenCode repair pass if verification failed
+        if: steps.triage.outputs.has_failures == 'true' && steps.verify1.outcome == 'failure'
+        continue-on-error: true
+        env:
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          BOT_BRANCH: ${{ steps.branch.outputs.branch_name }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          delta_snippet="$(cat /tmp/conformance_delta.md 2>/dev/null || true)"
+          verify_tail="$(tail -n 60 /tmp/conformance_verify.log 2>/dev/null || true)"
+          analyze_tail="$(tail -n 60 analyze_ast.log 2>/dev/null || true)"
+
+          cat > .dn_bot_repair_prompt.txt <<EOF
+          The independent full conformance verification failed (either analyzer errors, harness self-tests, or regressions against baseline.json).
+
+          Fix ONLY the regressions / analyzer errors below without reverting your valid improvements. Iterate using narrow \`--filter\` runs on the regressed test IDs.
+
+          ### Delta / Regressions
+          ${delta_snippet}
+
+          ### Verification Log Tail
+          \`\`\`
+          ${verify_tail}
+          \`\`\`
+
+          ### Analyzer Tail
+          \`\`\`
+          ${analyze_tail}
+          \`\`\`
+
+          Do NOT run full \`--suite all\`, do NOT edit \`opencode.json\`, and do NOT commit/push.
+          EOF
+
+          python3 /tmp/dn-bot-scripts/bot_progress.py run-opencode \
+            --workflow-type task \
+            --model "$OPENCODE_MODEL" \
+            --fallbacks "$OPENCODE_FALLBACKS" \
+            --prompt-file .dn_bot_repair_prompt.txt \
+            --log opencode-repair.log \
+            --events-log opencode-repair.events.jsonl \
+            --idle-timeout 420 \
+            --max-runtime 600 \
+            --publish-interval 45
+
+      - name: Final AOT conformance verification (pass 2)
+        id: verify2
+        if: steps.triage.outputs.has_failures == 'true' && steps.verify1.outcome == 'failure'
+        continue-on-error: true
+        env:
+          USE_AOT: ${{ steps.cfg.outputs.use_aot }}
+        run: |
+          set -euo pipefail
+          dart analyze third_party/tom_d4rt_ast/lib > analyze_ast.log 2>&1 || {
+            cat analyze_ast.log
+            grep -q "error •" analyze_ast.log && exit 1
+          }
+          (cd tool/dart_conformance && dart analyze && dart test test/conformance_harness_test.dart)
+
+          cd tool/dart_conformance
+          runner_cmd=(dart run bin/run_conformance.dart)
+          if [ "$USE_AOT" = "true" ] && dart compile exe bin/run_conformance.dart -o /tmp/run_conformance 2>/dev/null; then
+            runner_cmd=(/tmp/run_conformance)
+          fi
+
+          cp /tmp/baseline_before.json reports/baseline.json
+          "${runner_cmd[@]}" \
+            --suite all \
+            --concurrency "$(nproc)" \
+            --check-baseline \
+            --report-md reports/CI_REPORT.md \
+            --report-json reports/ci_results.json
+
+          cd "$GITHUB_WORKSPACE"
+          python3 /tmp/dn-bot-scripts/conformance_triage.py compare \
+            --before /tmp/baseline_before.json \
+            --after tool/dart_conformance/reports/ci_results.json \
+            --markdown-out /tmp/conformance_delta.md \
+            --github-output "$GITHUB_OUTPUT"
+
+          improvements="$(grep '^improvements_count=' "$GITHUB_OUTPUT" | tail -n1 | cut -d= -f2)"
+          if [ "${improvements:-0}" -gt 0 ]; then
+            cp tool/dart_conformance/reports/ci_results.json tool/dart_conformance/reports/baseline.json
+            cp tool/dart_conformance/reports/CI_REPORT.md tool/dart_conformance/reports/REPORT.md
+          fi
+
+      - name: Clean up ephemeral files & export recovery .patch
+        id: export-patch
+        if: always() && steps.triage.outputs.has_failures == 'true' && steps.branch.outputs.branch_name != ''
+        env:
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          BOT_BRANCH: ${{ steps.branch.outputs.branch_name }}
+          VERIFY1_OUTCOME: ${{ steps.verify1.outcome }}
+          VERIFY2_OUTCOME: ${{ steps.verify2.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/dn-bot-artifacts /tmp/dn-bot-patch
+          for f in opencode.log opencode.events.jsonl opencode-repair.log opencode-repair.events.jsonl analyze_ast.log conformance_brief.md /tmp/conformance_verify.log /tmp/conformance_delta.md; do
+            if [ -f "$f" ]; then
+              cp "$f" "/tmp/dn-bot-artifacts/$(basename "$f")"
+              cp "$f" "/tmp/dn-bot-patch/$(basename "$f")"
+            fi
+          done
+          if [ -f .dn_bot_pr_summary.md ]; then
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-pr-summary.md
+            cp .dn_bot_pr_summary.md /tmp/dn-bot-patch/pr_summary.md
+          fi
+
+          rm -rf .opencode
+          rm -f opencode.log opencode.events.jsonl opencode-repair.log opencode-repair.events.jsonl \
+            analyze_ast.log conformance_brief.md .dn_bot_pr_summary.md .dn_bot_prompt.txt .dn_bot_repair_prompt.txt \
+            tool/dart_conformance/reports/CI_REPORT.md tool/dart_conformance/reports/ci_results.json
+
+          verify_flag=()
+          if [ "$VERIFY1_OUTCOME" = "success" ] || [ "$VERIFY2_OUTCOME" = "success" ]; then
+            verify_flag=(--verify-passed)
+          fi
+
+          python3 /tmp/dn-bot-scripts/patch_resume.py export \
+            --out-dir /tmp/dn-bot-patch \
+            --base-sha "$BASE_SHA" \
+            --bot-branch "$BOT_BRANCH" \
+            --summary-line "Dart conformance fixes (${BOT_BRANCH})" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${verify_flag[@]}"
+
+      - name: Commit remaining changes, push branch, and optionally open fork PR
+        id: publish
+        if: always() && steps.triage.outputs.has_failures == 'true' && steps.branch.outputs.branch_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ steps.cfg.outputs.base_branch }}
+          BASE_SHA: ${{ steps.init.outputs.base_sha }}
+          BOT_BRANCH: ${{ steps.branch.outputs.branch_name }}
+          OUTPUT_MODE: ${{ steps.cfg.outputs.output_mode }}
+          TARGET_FILTER: ${{ steps.triage.outputs.target_filter }}
+          OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
+          VERIFY1_OUTCOME: ${{ steps.verify1.outcome }}
+          VERIFY2_OUTCOME: ${{ steps.verify2.outcome }}
+          NET_DELTA: ${{ steps.verify2.outputs.net_delta || steps.verify1.outputs.net_delta || '0' }}
+          PASS_AFTER: ${{ steps.verify2.outputs.pass_after || steps.verify1.outputs.pass_after || '' }}
+          EXEC_AFTER: ${{ steps.verify2.outputs.executed_after || steps.verify1.outputs.executed_after || '' }}
+          RATE_AFTER: ${{ steps.verify2.outputs.pass_rate_after || steps.verify1.outputs.pass_rate_after || '' }}
+        run: |
+          set -euo pipefail
+          verified="false"
+          if [ "$VERIFY1_OUTCOME" = "success" ] || [ "$VERIFY2_OUTCOME" = "success" ]; then
+            verified="true"
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git reset -- .opencode opencode*.log opencode*.jsonl analyze_ast.log conformance_brief.md \
+              .dn_bot_* tool/dart_conformance/reports/CI_REPORT.md tool/dart_conformance/reports/ci_results.json 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              if [ "$verified" = "true" ]; then
+                git commit -m "fix(conformance): improve Dart SDK conformance (${PASS_AFTER}/${EXEC_AFTER}, ${RATE_AFTER}%)"
+              else
+                git commit -m "wip(conformance): partial fixes on ${BOT_BRANCH} (verification pending)"
+              fi
+            fi
+          fi
+
+          ahead="$(git rev-list --count "${BASE_SHA}..HEAD" 2>/dev/null || echo 0)"
+          if [ "$ahead" -eq 0 ]; then
+            echo "No code changes produced; skipping push/PR."
+            python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+              --workflow-type task \
+              --step publish \
+              --status done \
+              --pct 100 \
+              --run-status skipped \
+              --branch "$BOT_BRANCH" \
+              --msg "No code changes committed on ${BOT_BRANCH}"
+            exit 0
+          fi
+
+          git push -u origin "$BOT_BRANCH"
+
+          pr_url=""
+          if [ "$OUTPUT_MODE" = "pr" ]; then
+            pr_title="fix(conformance): ${BOT_BRANCH#bot/conformance-}"
+            if [ "$verified" = "true" ] && [ -n "$PASS_AFTER" ]; then
+              pr_title="${pr_title} (${PASS_AFTER}/${EXEC_AFTER}, ${RATE_AFTER}%, ${NET_DELTA})"
+            elif [ "$verified" != "true" ]; then
+              pr_title="[WIP] ${pr_title}"
+            fi
+
+            {
+              echo "> Automated Dart SDK conformance fixer targeting \`${GITHUB_REPOSITORY}@${BASE_BRANCH}\` using \`${OPENCODE_MODEL}\`."
+              echo "> Target filter: \`${TARGET_FILTER}\`"
+              if [ "$verified" != "true" ]; then
+                echo "> **WIP**: Full verification did not pass cleanly; all changes were committed to \`${BOT_BRANCH}\` for follow-up."
+              fi
+              echo ""
+              if [ -f /tmp/conformance_delta.md ]; then
+                cat /tmp/conformance_delta.md
+                echo ""
+              fi
+              if [ -f /tmp/dn-bot-pr-summary.md ]; then
+                echo "### Fix Summary"
+                echo ""
+                cat /tmp/dn-bot-pr-summary.md
+                echo ""
+              fi
+              echo "---"
+              echo "- **Workflow Run:** ${DN_BOT_RUN_URL}"
+              echo "- **Recovery Patch Artifact:** \`dart-conformance-bot-patch-${GITHUB_RUN_ID}\`"
+            } > /tmp/pr_body.md
+
+            existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BOT_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$existing_pr" ]; then
+              gh pr edit "$existing_pr" --repo "$GITHUB_REPOSITORY" --title "$pr_title" --body-file /tmp/pr_body.md
+              pr_url="https://github.com/${GITHUB_REPOSITORY}/pull/${existing_pr}"
+            else
+              pr_url="$(gh pr create \
+                --repo "$GITHUB_REPOSITORY" \
+                --base "$BASE_BRANCH" \
+                --head "$BOT_BRANCH" \
+                --title "$pr_title" \
+                --body-file /tmp/pr_body.md)"
+            fi
+            echo "Fork PR ready: $pr_url"
+          fi
+
+          run_st="succeeded"
+          [ "$verified" != "true" ] && run_st="failed"
+          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
+            --workflow-type task \
+            --step publish \
+            --status done \
+            --pct 100 \
+            --run-status "$run_st" \
+            --branch "$BOT_BRANCH" \
+            --pr-url "$pr_url" \
+            --msg "Published ${ahead} commit(s) to ${BOT_BRANCH}${pr_url:+ (PR: ${pr_url})}"
+
+      - name: Upload recovery .patch bundle
+        if: always() && steps.export-patch.outputs.has_patch == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-conformance-bot-patch-${{ github.run_id }}
+          path: /tmp/dn-bot-patch
+          retention-days: 30
+
+      - name: Upload conformance bot logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-conformance-bot-logs-${{ github.run_id }}
+          path: /tmp/dn-bot-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Fail job if verification did not pass
+        if: steps.triage.outputs.has_failures == 'true' && steps.verify1.outcome != 'success' && steps.verify2.outcome != 'success'
+        run: |
+          echo "::error::Conformance verification failed (verify1=${{ steps.verify1.outcome }}, verify2=${{ steps.verify2.outcome }}). Partial edits were pushed to ${{ steps.branch.outputs.branch_name }} and exported to dart-conformance-bot-patch-${{ github.run_id }}."
+          exit 1
