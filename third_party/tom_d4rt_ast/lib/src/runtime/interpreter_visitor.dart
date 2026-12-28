@@ -784,8 +784,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   );
   final Map<SInstanceCreationExpression, Object?> _constInstanceCache =
       <SInstanceCreationExpression, Object?>{};
-  final Map<InterpretedClass, List<InterpretedInstance>>
-  _canonicalConstInstances = {};
+  final Map<String, List<InterpretedInstance>> _canonicalConstInstances = {};
   final Map<String, List<List<Object?>>> _canonicalConstLists = {};
   final Map<String, List<Map<Object?, Object?>>> _canonicalConstMaps = {};
   final Map<String, List<Set<Object?>>> _canonicalConstSets = {};
@@ -6625,7 +6624,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                 } finally {
                   _constContextDepth--;
                 }
-                return _canonicalizeConstInstance(instance);
+                return _canonicalizeConstInstance(
+                  instance,
+                  sourceNode: node,
+                );
               }
               boundConstructor.call(
                 this,
@@ -17389,11 +17391,24 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   Object? canonicalizeConstInstance(Object? created) =>
       _canonicalizeConstInstance(created);
 
-  Object? _canonicalizeConstInstance(Object? created) {
+  Object? _canonicalizeConstInstance(Object? created, {SAstNode? sourceNode}) {
     if (created is! InterpretedInstance) return created;
+    // Key by declaration identity + the generation of the code containing
+    // the `const` literal. After a hot reload reshapes a const class, code
+    // from the older generation (a suspended frame) still denotes the
+    // pre-reload canonical instance, while new code denotes an instance of
+    // the reshaped class — matching the VM's per-generation const pools.
+    final nodeGeneration = sourceNode == null
+        ? 0
+        : (declarationRegistry?.astNodeGeneration(sourceNode) ?? 0);
     final bucket = _canonicalConstInstances.putIfAbsent(
-      created.klass,
+      '${created.klass.declarationIdentity}#$nodeGeneration',
       () => <InterpretedInstance>[],
+    );
+    // ignore: avoid_print
+    print(
+      'CANON ${created.klass.declarationIdentity} gen=$nodeGeneration '
+      'bucket=${bucket.length}',
     );
     for (final existing in bucket) {
       if (existing.isConstIdenticalTo(created)) return existing;
@@ -17421,6 +17436,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           try {
             created = _canonicalizeConstInstance(
               _evaluateInstanceCreationExpression(node),
+              sourceNode: node,
             );
           } finally {
             _constContextDepth--;
@@ -17438,6 +17454,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       try {
         return _canonicalizeConstInstance(
           _evaluateInstanceCreationExpression(node),
+          sourceNode: node,
         );
       } finally {
         _constContextDepth--;

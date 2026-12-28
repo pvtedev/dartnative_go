@@ -1045,6 +1045,17 @@ class InterpretedClass implements Callable, RuntimeType {
     InterpreterVisitor visitor,
     List<RuntimeType>? typeArguments,
   ) {
+    // Hot reload: an older generation's class placeholder can be the
+    // object a suspended frame resolves `B()` through, while its
+    // ClassCell already publishes the new generation's class. Field
+    // initializers (including mixins applied by the new `with` clause)
+    // must come from the published class, not the stale placeholder —
+    // matching the VM, where a post-reload allocation is an instance of
+    // the reloaded class. Pre-reload instances keep their stored values.
+    final cell = classCell;
+    if (cell != null && cell.hasCurrent && !identical(cell.current, this)) {
+      return cell.current.createAndInitializeInstance(visitor, typeArguments);
+    }
     // Prevent direct instantiation of abstract classes
     if (isAbstract) {
       throw RuntimeD4rtException("Cannot instantiate abstract class '$name'.");
@@ -1881,19 +1892,27 @@ class InterpretedClass implements Callable, RuntimeType {
     while (pending.isNotEmpty) {
       final klass = pending.removeLast();
       if (!visited.add(klass)) continue;
+      // Resolve through the ClassCell before expanding successors: a
+      // superclass reached from a stale placeholder (e.g. `class B extends
+      // A` where B was deleted but A was reshaped to `A extends X extends
+      // C`) must contribute its CURRENT superclass chain, not the frozen
+      // edges of the generation that built the placeholder. This matches
+      // the VM's reshaped class hierarchy for live instances.
+      final current = klass.classCell?.current ?? klass;
+      if (!identical(current, klass)) visited.add(current);
       // Declaration identity, not instance identity: after a hot reload the
       // same declaration is (moduleUri, name), and a live instance's `klass`
       // resolves to the current version through its ClassCell (Phase 4).
       if (other is InterpretedClass
-          ? klass.isSameClassAs(other)
-          : identical(klass, other)) {
+          ? current.isSameClassAs(other)
+          : identical(current, other)) {
         return true;
       }
       if (other is BridgedClass) {
         for (final bridged in [
-          ?klass.bridgedSuperclass,
-          ...klass.bridgedMixins,
-          ...klass.bridgedInterfaces,
+          ?current.bridgedSuperclass,
+          ...current.bridgedMixins,
+          ...current.bridgedInterfaces,
         ]) {
           if (identical(bridged, other) || bridged.isSubtypeOf(other)) {
             return true;
@@ -1901,9 +1920,9 @@ class InterpretedClass implements Callable, RuntimeType {
         }
       }
       pending
-        ..addAll(klass.interfaces)
-        ..addAll(klass.mixins);
-      if (klass.superclass case final superclass?) pending.add(superclass);
+        ..addAll(current.interfaces)
+        ..addAll(current.mixins);
+      if (current.superclass case final superclass?) pending.add(superclass);
     }
     return false;
   }
@@ -2077,7 +2096,14 @@ class InterpretedInstance implements RuntimeValue {
   /// Structural identity check for `const` instance canonicalization.
   /// Flushes any fast slots into `_fields` before comparing.
   bool isConstIdenticalTo(InterpretedInstance other) {
-    if (!identical(klass, other.klass)) return false;
+    // Across a hot reload the same declaration is rebuilt as a fresh class
+    // object, so identity must be by declaration (module + name), not by
+    // object. This only ever pairs instances canonicalized by code of the
+    // same generation (see the per-generation const buckets), so the
+    // relaxed check cannot fuse instances of differently-shaped classes.
+    if (!identical(klass, other.klass) && !klass.isSameClassAs(other.klass)) {
+      return false;
+    }
     final myArgs = typeArguments;
     final otherArgs = other.typeArguments;
     if ((myArgs?.length ?? 0) != (otherArgs?.length ?? 0)) return false;
@@ -2092,7 +2118,11 @@ class InterpretedInstance implements RuntimeValue {
     other._flushSlotsIfNeeded();
     final myFields = _fieldsRaw;
     final otherFields = other._fieldsRaw;
-    if ((myFields?.length ?? 0) != (otherFields?.length ?? 0)) return false;
+    // Fields present only in [other] are ignored: after a hot reload adds a
+    // field to a const class, a `const` literal in pre-reload code creates
+    // an instance carrying the new field's initializer value, but must
+    // still canonicalize to the pre-reload instance (which lacks the slot).
+    // Every field this instance has must match exactly.
     if (myFields != null && otherFields != null) {
       for (final entry in myFields.entries) {
         if (!otherFields.containsKey(entry.key)) return false;

@@ -7981,10 +7981,26 @@ class InterpretedFunction implements Callable {
   ) {
     if (Logger.isDebug) {
       Logger.debug(
-        "[_startAsyncStateMachine] Scheduling state machine run for initial state: ${initialState.nextStateIdentifier?.runtimeType}",
+        "[_startAsyncStateMachine] Running state machine initial segment synchronously: ${initialState.nextStateIdentifier?.runtimeType}",
       );
     }
-    _scheduleStateMachineRun(visitor, initialState);
+    // Dart runs an async function's body synchronously until its first
+    // await (or completion). The state-machine segment likewise runs
+    // synchronously until it suspends or finishes, so invoking it here —
+    // rather than deferring to a microtask — preserves that observable
+    // ordering (side effects before the first await are visible to the
+    // caller immediately, as in the VM).
+    _runStateMachine(visitor, initialState).catchError((
+      Object error,
+      StackTrace stackTrace,
+    ) {
+      if (!initialState.completer.isCompleted) {
+        Logger.error(
+          "[StateMachine] Uncaught async error in initial segment: $error\n$stackTrace",
+        );
+        initialState.completer.completeError(error, stackTrace);
+      }
+    });
   }
 
   /// This function value spelled as the VM spells its type:

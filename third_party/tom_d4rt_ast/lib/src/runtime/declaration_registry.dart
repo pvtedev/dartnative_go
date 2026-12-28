@@ -1,5 +1,27 @@
 import 'package:tom_d4rt_ast/runtime.dart';
 
+/// Generation stamp per AST node, recorded when a function body is
+/// published by [DeclarationRegistry.stabilizeFunction].
+///
+/// Hot-reload const canonicalization needs to tell code belonging to an
+/// older generation (a suspended frame resumed after reload) apart from
+/// code belonging to the current one: the older code's `const` literals
+/// still denote the pre-reload canonical instances, while the new code's
+/// denote instances of the reshaped class. AST nodes carry no generation
+/// field of their own, so the registry keeps this side table.
+final Expando<int> _astNodeGenerations = Expando<int>('d4rtAstNodeGeneration');
+
+class _AstGenerationTagger extends SAstVisitor<void> {
+  final int generation;
+  _AstGenerationTagger(this.generation);
+
+  @override
+  void visitNode(SAstNode node) {
+    _astNodeGenerations[node] = generation;
+    node.visitChildren(this);
+  }
+}
+
 /// Stable identity of a swappable declaration.
 ///
 /// [moduleUri] scopes the name (so `a/foo.dart#Bar#baz` and
@@ -1666,6 +1688,12 @@ class DeclarationRegistry {
     Environment? home,
   }) {
     if (_journalOpen) {
+      // Stamp every node of the freshly published body with the current
+      // generation so const canonicalization can later tell which bundle
+      // generation an executing `const` literal belongs to.
+      fresh.body.accept<void>(_AstGenerationTagger(generation));
+    }
+    if (_journalOpen) {
       if (key.moduleUri.isNotEmpty) _redeclaredModules.add(key.moduleUri);
       _publishedFunctionsInGen.add(key);
     }
@@ -1759,6 +1787,11 @@ class DeclarationRegistry {
 
   /// Live cell for [key], or null. Diagnostics / tests only.
   FunctionCell? cellFor(DeclarationKey key) => _cells[key];
+
+  /// The bundle generation that published [node]'s enclosing function
+  /// body, or 0 when the node was never stamped (registry-less embedders,
+  /// nodes outside any stabilized function body).
+  int astNodeGeneration(SAstNode node) => _astNodeGenerations[node] ?? 0;
 
   final Map<DeclarationKey, VariableCell> _variableCells = {};
   final Map<DeclarationKey, ClassCell> _classCells = {};
