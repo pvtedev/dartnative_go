@@ -295,8 +295,25 @@ class BridgedClass implements RuntimeType {
 
   @override
   bool isSubtypeOf(RuntimeType other, {Object? value}) {
+    // A concrete (non-null) type is a subtype of `S?` exactly when it is a
+    // subtype of `S`; without this unwrap every comparison against a stored
+    // nullable type (e.g. `VoidCallback?`) answered false here while the
+    // other RuntimeType implementations answered true.
+    if (other is NullableRuntimeType) {
+      return isSubtypeOf(other.inner, value: value);
+    }
     // Any concrete type is a subtype of a type parameter (T)
     if (other is TypeParameter) return true;
+
+    // A function bridge is a subtype of a structural function type
+    // (`void Function()`, a typedef resolved to [FunctionRuntimeType]).
+    // This is the mirror of `FunctionRuntimeType.isSubtypeOf` accepting a
+    // bridged typedef (`nativeType: Function`): a native closure's runtime
+    // type is the `Function` bridge (see `Environment.getRuntimeType`),
+    // which carries no signature to check against, so acceptance is
+    // arity-blind — be permissive rather than refuse working callbacks
+    // such as `stop is void Function()` on a host `VoidCallback`.
+    if (other is FunctionRuntimeType && nativeType == Function) return true;
 
     // SCD90 — every value inhabits a top type, so this has to be asked before
     // anything else and for EVERY kind of target. It sits above the

@@ -2992,6 +2992,30 @@ class Environment {
         return resolved;
       }
 
+      // A native Dart function value (`() => void`, a host `VoidCallback`
+      // returned by a bridged API such as `effect(...)`) has no bridge
+      // registered under its exact function type, and the by-type registry
+      // keeps only ONE bridge per native type — every function typedef
+      // bridge (`VoidCallback`, `ValueChanged`, ...) shares the `Function`
+      // slot, so the `Function` bridge's `isAssignable` below is usually
+      // displaced and this lookup fell through to `null`. Null reads as
+      // "unknown" to some callers but as a hard `false` in `_valueHasType`,
+      // so `nativeClosure is VoidCallback`, `is void Function()` and (on
+      // branches with a checked assignment) `VoidCallback? stop =
+      // effect(...)` were all refused. Mirror `_toBridgedClassForValue`:
+      // a function value belongs to the `Function` bridge, found by NAME
+      // where the by-type slot may hold a typedef bridge instead. With no
+      // `Function` bridge in scope, an untyped function type still answers
+      // every function-type subtype question permissively.
+      if (value is Function) {
+        final functionBridge = findBridgedClassByName('Function');
+        if (functionBridge != null) {
+          (cacheHost._runtimeTypeCacheRaw ??= {})[rt] = functionBridge;
+          return functionBridge;
+        }
+        return FunctionRuntimeType.untyped();
+      }
+
       // C20a fix: When the runtime type isn't a registered bridge (e.g.
       // StatelessElement, StatefulElement, _WidgetStateOr), fall back to
       // `isAssignable` iteration ONCE per distinct runtimeType and cache the
