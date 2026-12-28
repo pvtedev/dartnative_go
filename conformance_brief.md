@@ -1,9 +1,9 @@
 # Dart SDK Conformance Triage Brief
 
 - **Baseline:** `3177/3908` passing (`81.29%`), `731` failing
-- **Suite scope:** `language`
+- **Suite scope:** `all`
 - **Target filter:** `^(language/(regress|nnbd)/)`
-- **Matching fixable failures:** `692`
+- **Matching fixable failures:** `717`
 
 ## Top Remaining Categories in Scope
 
@@ -13,10 +13,10 @@
 | `nnbd` | 44 | `language/nnbd/boolean_conversion/boolean_conversion_strong_test`, `language/nnbd/const/potentially_constant_types_test`, `language/nnbd/constant_null_safety_mode_test` |
 | `generic` | 34 | `language/generic/closure_test/01`, `language/generic/closure_test/none`, `language/generic/deep_test` |
 | `extension_methods` | 25 | `language/extension_methods/basic_static_extension_test`, `language/extension_methods/extension_operation_in_const_test/none`, `language/extension_methods/null_aware_promotion_test` |
+| `hot_reload` | 25 | `hot_reload/async_call_deleted_top_level_function_vm`, `hot_reload/async_call_top_level_function_parameters_change_vm`, `hot_reload/call_instance_method_parameters_change_vm` |
 | `unsorted` | 21 | `language/unsorted/bottom_test`, `language/unsorted/callable_runtime_test`, `language/unsorted/checked_method_error_order_test` |
 | `function_subtype` | 20 | `language/function_subtype/bound_closure7_test`, `language/function_subtype/call0_test`, `language/function_subtype/call1_test` |
 | `dot_shorthands` | 19 | `language/dot_shorthands/constructor/constructor_cascade_test`, `language/dot_shorthands/constructor/constructor_collection_literal_test`, `language/dot_shorthands/equality/equality_context_type_test` |
-| `mixin` | 19 | `language/mixin/and_extension_member_test`, `language/mixin/bound_test`, `language/mixin/covariant_mixin_stub_test` |
 
 ## Target Failure Details (Focus Here)
 
@@ -88,9 +88,9 @@
 ## Fast Iteration Commands (run inside `tool/dart_conformance/`)
 
 ```bash
-dart run bin/run_conformance.dart --suite language --filter "^(language/(regress|nnbd)/)" -v
+dart run bin/run_conformance.dart --suite all --filter "^(language/(regress|nnbd)/)" -v
 # Cross-check failures against host Dart VM:
-dart run bin/run_conformance.dart --suite language --filter "^(language/(regress|nnbd)/)" --diff failures -v
+dart run bin/run_conformance.dart --suite all --filter "^(language/(regress|nnbd)/)" --diff failures -v
 # Fast harness self-test (~2s):
 dart test test/conformance_harness_test.dart
 ```

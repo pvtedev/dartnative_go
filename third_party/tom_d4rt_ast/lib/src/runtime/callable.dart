@@ -652,26 +652,39 @@ class InterpretedFunction implements Callable {
       final fnEnv = (tps != null && tps.isNotEmpty)
           ? Environment(enclosing: env)
           : env;
+      final tpNames = <String>[];
       if (tps != null) {
+        // Register all placeholders first so mutually-recursive/F-bounded
+        // bounds can resolve their sibling parameters.
         for (final tp in tps) {
-          final tpName = tp.name?.name;
-          if (tpName != null && tpName.isNotEmpty) {
-            RuntimeType? bound;
-            if (tp.bound != null) {
-              try {
-                bound = _resolveTypeAnnotationDynamic(
-                  tp.bound!,
-                  fnEnv,
-                  preserveTypeArguments: true,
-                );
-              } catch (_) {
-                bound = null;
-              }
-            }
-            fnEnv.define(tpName, TypeParameter(tpName, bound: bound));
+          final tpName = tp.name?.name ?? '';
+          tpNames.add(tpName);
+          if (tpName.isNotEmpty) {
+            fnEnv.define(tpName, TypeParameter(tpName));
           }
         }
+        for (final tp in tps) {
+          final tpName = tp.name?.name ?? '';
+          if (tpName.isEmpty) continue;
+          RuntimeType? bound;
+          if (tp.bound != null) {
+            try {
+              bound = _resolveTypeAnnotationDynamic(
+                tp.bound!,
+                fnEnv,
+                preserveTypeArguments: true,
+              );
+            } catch (_) {
+              bound = null;
+            }
+          }
+          fnEnv.define(tpName, TypeParameter(tpName, bound: bound));
+        }
       }
+      final tpBounds = <RuntimeType?>[
+        for (final name in tpNames)
+          (fnEnv.readBinding(name) as TypeParameter?)?.bound,
+      ];
       final returnTypeNode = typeNode.returnType;
       final returnType = returnTypeNode == null
           ? const NamedRuntimeType('dynamic')
@@ -683,11 +696,14 @@ class InterpretedFunction implements Callable {
       final positional = <RuntimeType>[];
       final optionalPositional = <RuntimeType>[];
       final named = <String, RuntimeType>{};
+      final requiredNamed = <String>{};
       final params = typeNode.parameters?.parameters ?? const [];
       for (final param in params) {
         final paramType = _paramRuntimeType(param, fnEnv);
         if (param.isNamed) {
-          named[param.name?.name ?? ''] = paramType;
+          final name = param.name?.name ?? '';
+          named[name] = paramType;
+          if (param.isRequired) requiredNamed.add(name);
         } else if (param.isOptionalPositional) {
           optionalPositional.add(paramType);
         } else {
@@ -701,7 +717,10 @@ class InterpretedFunction implements Callable {
           positionalParameterTypes: positional,
           optionalPositionalParameterTypes: optionalPositional,
           namedParameterTypes: named,
-          typeParameterCount: tps?.length ?? 0,
+          requiredNamedParameters: requiredNamed,
+          typeParameterNames: tpNames,
+          typeParameterBounds: tpBounds,
+          typeParameterCount: tpNames.length,
         ),
       );
     } else {
@@ -1123,21 +1142,32 @@ class InterpretedFunction implements Callable {
       return AppliedRuntimeType(base, args);
     }
     if (type is FunctionRuntimeType) {
+      final innerSubst = Map<String, RuntimeType>.of(subst);
+      for (final name in type.typeParameterNames) {
+        innerSubst.remove(name);
+      }
       return FunctionRuntimeType(
-        returnType: _substituteTypeParams(type.returnType, subst),
+        returnType: _substituteTypeParams(type.returnType, innerSubst),
         positionalParameterTypes: [
           for (final p in type.positionalParameterTypes)
-            _substituteTypeParams(p, subst),
+            _substituteTypeParams(p, innerSubst),
         ],
         optionalPositionalParameterTypes: [
           for (final p in type.optionalPositionalParameterTypes)
-            _substituteTypeParams(p, subst),
+            _substituteTypeParams(p, innerSubst),
         ],
         namedParameterTypes: {
           for (final e in type.namedParameterTypes.entries)
-            e.key: _substituteTypeParams(e.value, subst),
+            e.key: _substituteTypeParams(e.value, innerSubst),
         },
+        requiredNamedParameters: type.requiredNamedParameters,
+        typeParameterNames: type.typeParameterNames,
+        typeParameterBounds: [
+          for (final bound in type.typeParameterBounds)
+            bound == null ? null : _substituteTypeParams(bound, innerSubst),
+        ],
         typeParameterCount: type.typeParameterCount,
+        isUntyped: false,
       );
     }
     if (type is RecordRuntimeType) {
@@ -1179,10 +1209,46 @@ class InterpretedFunction implements Callable {
     if (typeParameterNames.isNotEmpty) {
       typeEnv = Environment(enclosing: _closure);
       for (final tpName in typeParameterNames) {
-        typeEnv.define(
-          tpName,
-          TypeParameter(tpName, bound: typeParameterBounds[tpName]),
-        );
+        var bound = typeParameterBounds[tpName];
+        print('DBG callableRT tp=$tpName bound=$bound closure=${identical(_closure, _detachedHome)} X=${_closure.readBinding('X')}');
+        if (bound != null) {
+          // Method type-parameter bounds may mention class type parameters
+          // (e.g. `void f<Y extends X>()`); substitute the receiver's actual
+          // type arguments for those names.
+          final subst = <String, RuntimeType>{};
+          void collectParams(RuntimeType t) {
+            if (t is TypeParameter) {
+              final actual = _closure.readBinding(t.name);
+              if (actual is RuntimeType && actual is! TypeParameter) {
+                subst[t.name] = actual;
+              }
+            } else if (t is NullableRuntimeType) {
+              collectParams(t.inner);
+            } else if (t is AppliedRuntimeType) {
+              collectParams(t.baseType);
+              for (final a in t.typeArguments) {
+                collectParams(a);
+              }
+            } else if (t is FunctionRuntimeType) {
+              collectParams(t.returnType);
+              for (final p in t.positionalParameterTypes) {
+                collectParams(p);
+              }
+              for (final p in t.optionalPositionalParameterTypes) {
+                collectParams(p);
+              }
+              for (final p in t.namedParameterTypes.values) {
+                collectParams(p);
+              }
+            }
+          }
+
+          collectParams(bound);
+          if (subst.isNotEmpty) {
+            bound = _substituteTypeParams(bound, subst);
+          }
+        }
+        typeEnv.define(tpName, TypeParameter(tpName, bound: bound));
       }
     } else {
       typeEnv = _closure;
@@ -1197,6 +1263,7 @@ class InterpretedFunction implements Callable {
     final positional = <RuntimeType>[];
     final optionalPositional = <RuntimeType>[];
     final named = <String, RuntimeType>{};
+    final requiredNamed = <String>{};
     final params = _parameters?.parameters;
     Set<String>? covariantClassTypeParams;
     final self = boundThis;
@@ -1282,6 +1349,7 @@ class InterpretedFunction implements Callable {
         }
         if (param.isNamed) {
           named[paramName] = paramType;
+          if (param.isRequired) requiredNamed.add(paramName);
         } else if (param.isOptionalPositional) {
           optionalPositional.add(paramType);
           posIdx++;
@@ -1291,13 +1359,46 @@ class InterpretedFunction implements Callable {
         }
       }
     }
+    final tpNames = List<String>.unmodifiable(typeParameterNames);
+    final tpBounds = <RuntimeType?>[
+      for (final name in tpNames) typeParameterBounds[name],
+    ];
     return _cachedCallableRuntimeType = FunctionRuntimeType(
       returnType: returnType,
       positionalParameterTypes: positional,
       optionalPositionalParameterTypes: optionalPositional,
       namedParameterTypes: named,
-      typeParameterCount: typeParameterNames.length,
+      requiredNamedParameters: requiredNamed,
+      typeParameterNames: tpNames,
+      typeParameterBounds: tpBounds,
+      typeParameterCount: tpNames.length,
     );
+  }
+
+  /// The structural runtime type of this callable after binding its generic
+  /// type parameters to [typeArgs] (used for instantiated tear-offs).
+  RuntimeType instantiateCallableRuntimeType(List<RuntimeType> typeArgs) {
+    final base = callableRuntimeType;
+    if (typeParameterNames.isEmpty) return base;
+    final subst = <String, RuntimeType>{};
+    for (var i = 0; i < typeParameterNames.length; i++) {
+      subst[typeParameterNames[i]] = i < typeArgs.length
+          ? typeArgs[i]
+          : const NamedRuntimeType('dynamic');
+    }
+    final substituted = _substituteTypeParams(base, subst);
+    if (substituted is FunctionRuntimeType) {
+      return FunctionRuntimeType(
+        returnType: substituted.returnType,
+        positionalParameterTypes: substituted.positionalParameterTypes,
+        optionalPositionalParameterTypes:
+            substituted.optionalPositionalParameterTypes,
+        namedParameterTypes: substituted.namedParameterTypes,
+        requiredNamedParameters: substituted.requiredNamedParameters,
+        typeParameterCount: 0,
+      );
+    }
+    return substituted;
   }
 
   // Private constructor for bind

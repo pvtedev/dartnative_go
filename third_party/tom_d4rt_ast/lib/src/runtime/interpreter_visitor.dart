@@ -2888,8 +2888,8 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         case 'hashCode':
           return prefixValue.hashCode;
         case 'runtimeType':
-          // Return Function as the runtimeType for all callable types
-          return Function;
+          return environment.getRuntimeType(prefixValue) ??
+              prefixValue.runtimeType;
         case 'toString':
           return NativeFunction(
             (_, args, _, _) {
@@ -8381,7 +8381,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       }
       switch (propertyName) {
         case 'runtimeType':
-          return target.runtimeType;
+          return environment.getRuntimeType(target) ?? target.runtimeType;
         case 'hashCode':
           return target.hashCode;
         case 'toString':
@@ -17105,24 +17105,39 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
         (typeParameters != null && typeParameters.typeParameters.isNotEmpty)
         ? Environment(enclosing: env)
         : env;
+    final tpNames = <String>[];
+    final tpBounds = <RuntimeType?>[];
     if (typeParameters != null) {
       for (final tp in typeParameters.typeParameters) {
-        final tpName = tp.name?.name;
-        if (tpName != null && tpName.isNotEmpty) {
-          RuntimeType? bound;
-          if (tp.bound != null) {
-            try {
-              bound = _resolveTypeAnnotationWithEnvironment(
-                tp.bound,
-                effectiveEnv,
-                preserveTypeArguments: true,
-              );
-            } catch (_) {
-              bound = null;
-            }
-          }
-          effectiveEnv.define(tpName, TypeParameter(tpName, bound: bound));
+        final tpName = tp.name?.name ?? '';
+        tpNames.add(tpName);
+        if (tpName.isNotEmpty) {
+          effectiveEnv.define(tpName, TypeParameter(tpName));
         }
+      }
+      for (final tp in typeParameters.typeParameters) {
+        final tpName = tp.name?.name ?? '';
+        if (tpName.isEmpty) continue;
+        RuntimeType? bound;
+        if (tp.bound != null) {
+          try {
+            bound = _resolveTypeAnnotationWithEnvironment(
+              tp.bound,
+              effectiveEnv,
+              preserveTypeArguments: true,
+            );
+          } catch (_) {
+            bound = null;
+          }
+        }
+        effectiveEnv.define(tpName, TypeParameter(tpName, bound: bound));
+      }
+      for (final tp in typeParameters.typeParameters) {
+        final tpName = tp.name?.name ?? '';
+        final binding = tpName.isEmpty
+            ? null
+            : effectiveEnv.readBinding(tpName);
+        tpBounds.add(binding is TypeParameter ? binding.bound : null);
       }
     }
     final returnType = _resolveTypeAnnotationWithEnvironment(
@@ -17133,6 +17148,7 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     final positional = <RuntimeType>[];
     final optionalPositional = <RuntimeType>[];
     final named = <String, RuntimeType>{};
+    final requiredNamed = <String>{};
     if (parameters != null) {
       for (final param in parameters.parameters) {
         final paramType = _resolveFormalParameterRuntimeType(
@@ -17140,7 +17156,9 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
           effectiveEnv,
         );
         if (param.isNamed) {
-          named[_formalParameterName(param) ?? ''] = paramType;
+          final name = _formalParameterName(param) ?? '';
+          named[name] = paramType;
+          if (param.isRequired) requiredNamed.add(name);
         } else if (param.isOptional) {
           optionalPositional.add(paramType);
         } else {
@@ -17153,7 +17171,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       positionalParameterTypes: positional,
       optionalPositionalParameterTypes: optionalPositional,
       namedParameterTypes: named,
-      typeParameterCount: typeParameters?.typeParameters.length ?? 0,
+      requiredNamedParameters: requiredNamed,
+      typeParameterNames: tpNames,
+      typeParameterBounds: tpBounds,
+      typeParameterCount: tpNames.length,
     );
   }
 

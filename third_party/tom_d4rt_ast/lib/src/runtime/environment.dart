@@ -2931,17 +2931,7 @@ class Environment {
     if (value is InstantiatedCallable) {
       final target = value.target;
       if (target is InterpretedFunction) {
-        final fnType = target.callableRuntimeType;
-        if (fnType is FunctionRuntimeType) {
-          return FunctionRuntimeType(
-            returnType: fnType.returnType,
-            positionalParameterTypes: fnType.positionalParameterTypes,
-            optionalPositionalParameterTypes:
-                fnType.optionalPositionalParameterTypes,
-            namedParameterTypes: fnType.namedParameterTypes,
-            typeParameterCount: 0,
-          );
-        }
+        return target.instantiateCallableRuntimeType(value.typeArguments);
       }
     }
     // DFUB5: derive a structural record type from the record's live field

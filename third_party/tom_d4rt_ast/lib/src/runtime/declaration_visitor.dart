@@ -72,9 +72,10 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
           }
         }
       }
+      final typeParams =
+          node.typeParameters?.typeParameters ?? const <STypeParameter>[];
       final typeParamNames = <String>[
-        for (final tp
-            in node.typeParameters?.typeParameters ?? const <STypeParameter>[])
+        for (final tp in typeParams)
           if (tp.name?.name case final tpName?) tpName,
       ];
       environment.define(
@@ -82,6 +83,7 @@ class DeclarationVisitor extends GeneralizingSAstVisitor<void> {
         FunctionTypedefType(
           name: aliasName,
           typeParameterNames: typeParamNames,
+          typeParameterDeclarations: typeParams,
           functionType: type,
           declaringEnvironment: environment,
           requiredPositional: req,
