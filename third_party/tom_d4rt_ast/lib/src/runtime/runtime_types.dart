@@ -1850,7 +1850,7 @@ class InterpretedClass implements Callable, RuntimeType {
       if (base is InterpretedClass) {
         final currentBase = base.classCell?.current ?? base;
         final selfArgs = value is InterpretedInstance &&
-                value.klass.isSameClassAs(currentBase)
+                value.klass.isSameClassAs(self)
             ? value.typeArguments
             : null;
         final resolvedArgs = self.isSameClassAs(currentBase)

@@ -2774,11 +2774,35 @@ class InterpretedFunction implements Callable {
       final compiled = AstFastCompiler.tryGetCompiledFunction(this);
       if (compiled != null &&
           positionalArguments.length == compiled.paramCount) {
-        final fastResult = compiled.tryInvokeExternal(
-          visitor,
-          this,
-          positionalArguments,
-        );
+        final registry = visitor.declarationRegistry;
+        final codeGeneration = currentCode.generation;
+        // Only stale pre-reload closures need to expose themselves as the
+        // active function while executing, so calls they make observe the old
+        // caller generation against reloaded callees.
+        final exposeStaleCaller =
+            registry != null &&
+            codeGeneration > 0 &&
+            codeGeneration < registry.generation;
+        Object? fastResult;
+        if (exposeStaleCaller) {
+          final fastPreviousFunction = visitor.currentFunction;
+          visitor.currentFunction = this;
+          try {
+            fastResult = compiled.tryInvokeExternal(
+              visitor,
+              this,
+              positionalArguments,
+            );
+          } finally {
+            visitor.currentFunction = fastPreviousFunction;
+          }
+        } else {
+          fastResult = compiled.tryInvokeExternal(
+            visitor,
+            this,
+            positionalArguments,
+          );
+        }
         if (!identical(fastResult, AstFastCompiler.kNotHandled)) {
           return fastResult;
         }
