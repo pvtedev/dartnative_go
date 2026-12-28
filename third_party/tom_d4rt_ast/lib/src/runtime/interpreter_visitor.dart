@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' as io;
 import 'package:tom_d4rt_ast/runtime.dart';
 
 import 'declaration_registry.dart';
@@ -857,17 +858,24 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   final Map<SVariableDeclaration, Object?> _constLocalCache =
       <SVariableDeclaration, Object?>{};
 
-  /// Clears all per-visitor `const` canonicalization caches.
-  void clearConstCaches() {
-    _constCollectionCache.clear();
-    _constInstanceCache.clear();
-    _canonicalConstInstances.clear();
-    _canonicalConstLists.clear();
-    _canonicalConstMaps.clear();
-    _canonicalConstSets.clear();
-    _constListCache.clear();
-    _constLocalCache.clear();
-  }
+  /// Clears per-visitor `const` canonicalization caches.
+  ///
+  /// Deliberately a no-op for the structural canonical buckets AND the
+  /// node-keyed caches: canonical `const` identity is a property of the
+  /// values, not of the generation that produced them. The VM keeps
+  /// `const Fruit('Pear')` identical across a hot reload whose class shape
+  /// is unchanged — including when the referencing expression is suspended
+  /// pre-reload code resuming afterwards — and mints a new canonical
+  /// instance only when the shape (fields) actually changed. New-generation
+  /// code brings new AST nodes, so stale node entries are simply never
+  /// consulted again; the bucket search enforces the shape distinction
+  /// ([_canonicalizeConstInstance] compares class and field-by-field with
+  /// `identical()`, so a reloaded class that gained a field misses the old
+  /// entry and creates a fresh canonical instance, while an unchanged
+  /// class hits and returns the pre-reload object suspended code holds).
+  /// A fresh visitor (new run / hot restart) starts with empty caches, as
+  /// before.
+  void clearConstCaches() {}
 
   /// True when [typeArgsNode] references no in-scope [TypeParameter].
   bool _hasTypeParameterInTypeArgs(STypeArgumentList? typeArgsNode) {
@@ -17203,6 +17211,11 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
 
   @override
   Object? visitInstanceCreationExpression(SInstanceCreationExpression node) {
+    if (node.constructorName?.type?.name?.name == 'Fruit') {
+      io.stderr.writeln(
+        'PROBE visitICE visitor=${identityHashCode(this)} node=${identityHashCode(node)} isConst=${node.isConst} cacheHas=${_constInstanceCache.containsKey(node)} bucketSize=${_canonicalConstInstances.length} gen=${declarationRegistry?.generation}',
+      );
+    }
     final inConst = node.isConst || _constContextDepth > 0;
     if (node.isConst) {
       final cached = _constInstanceCache[node];

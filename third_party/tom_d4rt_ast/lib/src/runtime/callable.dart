@@ -229,6 +229,11 @@ class InterpretedFunction implements Callable {
   static final Object _kBoundThisUnresolved = Object();
   Object? _cachedBoundThis = _kBoundThisUnresolved;
 
+  /// The unbound shell this bound copy was made from, for registry-less
+  /// (detached) binds where there is no [FunctionCell] to share. Cell-backed
+  /// bound copies compare by cell instead (see [operator ==]).
+  InterpretedFunction? _boundSource;
+
   /// The executable payload currently backing this shell.
   FunctionCode get currentCode {
     final cell = _cell;
@@ -1649,7 +1654,50 @@ class InterpretedFunction implements Callable {
       typeParameterBounds: typeParameterBounds, // Copy type parameter bounds
     );
     boundFunction._cachedBoundThis = instance;
+    boundFunction._boundSource = this;
     return boundFunction;
+  }
+
+  /// Function equality, as Dart defines it for tear-offs: two bound method
+  /// tear-offs are equal iff they tear off the same declaration for the
+  /// identical receiver. Equality is NOT identity — the VM mints a fresh
+  /// tear-off object per evaluation, so `identical(obj.m, obj.m)` is false
+  /// while `obj.m == obj.m` is true (this is what lets a fresh tear-off
+  /// deduplicate in a guest `Set` and `remove` an earlier one).
+  ///
+  /// Everything else — canonical shells, closures, static/top-level
+  /// tear-offs (the shared shell itself) — keeps plain identity equality:
+  /// a second evaluation returns the very same shell object, so the
+  /// [identical] fast path above already answers true for those.
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! InterpretedFunction) return false;
+    if (_cell != null &&
+        other._cell != null &&
+        _boundClosure != null &&
+        other._boundClosure != null) {
+      return identical(_cell, other._cell) &&
+          identical(boundThis, other.boundThis);
+    }
+    final source = _boundSource;
+    if (source != null && other._boundSource != null) {
+      return identical(source, other._boundSource) &&
+          identical(boundThis, other.boundThis);
+    }
+    return false;
+  }
+
+  @override
+  int get hashCode {
+    if (_cell != null && _boundClosure != null) {
+      return Object.hash(identityHashCode(_cell), identityHashCode(boundThis));
+    }
+    final source = _boundSource;
+    if (source != null) {
+      return Object.hash(identityHashCode(source), identityHashCode(boundThis));
+    }
+    return identityHashCode(this);
   }
 
   /// Helper to setup environment, bind args, and run initializers.

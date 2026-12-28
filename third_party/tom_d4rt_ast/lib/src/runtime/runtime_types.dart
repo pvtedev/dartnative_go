@@ -3066,8 +3066,12 @@ class InterpretedInstance implements RuntimeValue {
 
       final method = currentClass.findInstanceMethod(name);
       if (method != null && !_forwardsToNoSuchMethod(method)) {
-        // Perf S2: cached tear-off — bind once, reuse on subsequent accesses.
-        return bindMethodCached(method); // Bound to the *original* 'this'
+        // Fresh tear-off per access, as the VM does: two evaluations of
+        // `obj.method` are `==` (same receiver + same declaration, see
+        // InterpretedFunction.==) but NOT identical. The cached binding
+        // (bindMethodCached) is kept only for immediate-call fast paths
+        // where the returned object's identity is unobservable.
+        return method.bind(this); // Bound to the *original* 'this'
       }
 
       // Bug-45 (narrowed): widget access on State<T> subclass instances
@@ -3238,8 +3242,8 @@ class InterpretedInstance implements RuntimeValue {
 
       final method = mixin.findInstanceMethod(name);
       if (method != null) {
-        // Perf S2: cached tear-off — see [_boundMethodCache].
-        return bindMethodCached(method);
+        // Fresh tear-off per access — see the findInstanceMethod site above.
+        return method.bind(this);
       }
     }
 
@@ -5162,6 +5166,87 @@ class InterpretedGenericType implements Type {
 
   @override
   int get hashCode => Object.hash(klass, toString());
+}
+
+/// The carrier [value] answers identity questions with, in guest terms:
+/// the object a script's `identical()` / `identityHashCode()` compares.
+///
+/// A native proxy and the interpreted instance behind it are one object to
+/// a script. A bare bridged CLASS NAME and the native `Type` it denotes are
+/// one object too (`String` evaluates to its BridgedClass, `'x'.runtimeType`
+/// is the native `Type`, and Dart answers that pair identical true).
+///
+/// An interpreted TYPE is likewise one object in Dart — the VM canonicalises
+/// Type values, so `identical(T, T)` holds and a type captured before a hot
+/// reload stays identical to the same type after it. The interpreter instead
+/// rebuilds the InterpretedClass (and every AppliedRuntimeType over it) per
+/// generation, so the objects themselves differ. Answer with a canonical
+/// token keyed by the declaration the type denotes, which is exactly the
+/// identity a script can observe: two carriers of the same type share a
+/// token, different types never do.
+Object? d4rtIdentityCarrier(Object? value) {
+  final behind = D4.interpretedBehind(value);
+  if (behind != null) return behind;
+  if (value is BridgedClass) return value.nativeType;
+  if (value is InterpretedClass ||
+      value is AppliedRuntimeType ||
+      value is InterpretedGenericType ||
+      value is WrittenCollectionType) {
+    return _typeIdentityToken(_typeIdentityKeyOfValue(value as Object));
+  }
+  return value;
+}
+
+/// Guest `identical(a, b)`, for embedders that compare script values from
+/// host code (a `package:expect` shim reimplementing `Expect.identical`
+/// must ask this, not host `identical`, or cross-generation Type values
+/// and proxy carriers compare unequal where Dart says identical).
+bool d4rtGuestIdentical(Object? a, Object? b) =>
+    identical(d4rtIdentityCarrier(a), d4rtIdentityCarrier(b));
+
+/// Guest `identityHashCode(value)`; see [d4rtGuestIdentical].
+int d4rtGuestIdentityHashCode(Object? value) =>
+    identityHashCode(d4rtIdentityCarrier(value));
+
+/// Canonical identity tokens for interpreted types, keyed by the structural
+/// key [_typeIdentityKeyOfValue] derives. Process-wide because identity is
+/// only ever compared between values of one script run; a token minted for
+/// one run answering for another run's identical spelling is harmless.
+final Map<String, Object> _typeIdentityTokens = {};
+
+Object _typeIdentityToken(String key) =>
+    _typeIdentityTokens.putIfAbsent(key, Object.new);
+
+String _typeIdentityKeyOfValue(Object value) {
+  if (value is InterpretedGenericType) {
+    return 'applied:${_typeIdentityKey(value.klass)}<'
+        '${value.typeArguments.map(_typeIdentityKey).join(',')}>';
+  }
+  if (value is WrittenCollectionType) {
+    return 'applied:bridged:${value.className}<'
+        '${value.typeArguments.map(_typeIdentityKey).join(',')}>';
+  }
+  return _typeIdentityKey(value as RuntimeType);
+}
+
+String _typeIdentityKey(RuntimeType type) {
+  if (type is InterpretedClass) {
+    return 'class:${type.declarationIdentity}';
+  }
+  if (type is AppliedRuntimeType) {
+    return 'applied:${_typeIdentityKey(type.baseType)}<'
+        '${type.typeArguments.map(_typeIdentityKey).join(',')}>';
+  }
+  if (type is BridgedClass) return 'bridged:${type.name}';
+  if (type is NullableRuntimeType) {
+    return 'nullable:${_typeIdentityKey(type.inner)}?';
+  }
+  if (type is FutureOrRuntimeType) {
+    return 'futureor:${_typeIdentityKey(type.inner)}';
+  }
+  // Function/record/named structural types: the name is their full
+  // structural spelling, so equal spellings are the same type.
+  return '${type.runtimeType}:${type.name}';
 }
 
 /// Native [Iterator] driving an interpreted `iterator` object through its

@@ -178,7 +178,11 @@ void registerExpectBridges(
         final a = _unwrap(pos[0]);
         final b = _unwrap(pos[1]);
         final reason = pos.length > 2 ? _asReason(pos[2]) : '';
-        if (!identical(a, b)) {
+        // pkg:expect's identical() is Dart's identical() — ask the
+        // interpreter's guest identity (Type canonicalisation across
+        // carriers/generations, proxy unwrapping), not host identical()
+        // on internal carrier objects.
+        if (!d4rtGuestIdentical(a, b)) {
           _fail(
             'Expect.identical(expected: <$a>, actual: <$b>$reason) fails.',
           );
@@ -189,7 +193,7 @@ void registerExpectBridges(
         final a = _unwrap(pos[0]);
         final b = _unwrap(pos[1]);
         final reason = pos.length > 2 ? _asReason(pos[2]) : '';
-        if (identical(a, b)) {
+        if (d4rtGuestIdentical(a, b)) {
           _fail(
             'Expect.notIdentical(unexpected: <$a>, actual: <$b>$reason) fails.',
           );
@@ -202,7 +206,7 @@ void registerExpectBridges(
         if (list.length > 1) {
           final first = list.first;
           for (var i = 1; i < list.length; i++) {
-            if (!identical(first, list[i])) {
+            if (!d4rtGuestIdentical(first, list[i])) {
               _fail('Expect.allIdentical($list$reason) fails at index $i.');
             }
           }
@@ -214,7 +218,7 @@ void registerExpectBridges(
         final reason = pos.length > 1 ? _asReason(pos[1]) : '';
         for (var i = 0; i < list.length; i++) {
           for (var j = i + 1; j < list.length; j++) {
-            if (identical(list[i], list[j])) {
+            if (d4rtGuestIdentical(list[i], list[j])) {
               _fail(
                 'Expect.allDistinct($list$reason) fails: indices $i and $j are identical.',
               );
