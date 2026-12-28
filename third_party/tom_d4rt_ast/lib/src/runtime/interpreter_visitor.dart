@@ -844,7 +844,13 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     final expanded = <RuntimeType>[];
     for (final argNode in targetArgNodes) {
       try {
-        expanded.add(_resolveTypeAnnotationWithEnvironment(argNode, subEnv));
+        expanded.add(
+          _resolveTypeAnnotationWithEnvironment(
+            argNode,
+            subEnv,
+            preserveTypeArguments: true,
+          ),
+        );
       } catch (_) {
         expanded.add(const NamedRuntimeType('dynamic'));
       }
@@ -852,6 +858,108 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
     if (expanded.length != targetParamCount) return null;
     return expanded;
   }
+  /// Infers type-alias type arguments from runtime `Type` values passed as
+  /// constructor arguments (e.g. `T(typeOf<List<num>>())` where
+  /// `typedef T<X> = C<List<X>>`).
+  Map<String, RuntimeType> _inferAliasArgsFromRuntimeArgs(
+    STypedefDeclaration alias,
+    List<Object?> positionalArgs,
+    Map<String, Object?> namedArgs,
+  ) {
+    final bindings = <String, RuntimeType>{};
+    final target = alias.type;
+    if (target is! SNamedType) return bindings;
+    final targetArgNodes = target.typeArguments?.arguments;
+    final aliasParams =
+        alias.typeParameters?.typeParameters ?? const <STypeParameter>[];
+    if (targetArgNodes == null ||
+        targetArgNodes.isEmpty ||
+        aliasParams.isEmpty) {
+      return bindings;
+    }
+    final aliasParamNames = <String>{
+      for (final p in aliasParams)
+        if (p.name?.name case final n?) n,
+    };
+    final hasStructure = targetArgNodes.any((node) {
+      if (node is! SNamedType) return false;
+      final args = node.typeArguments?.arguments;
+      return !(aliasParamNames.contains(node.name?.name) &&
+          (args == null || args.isEmpty));
+    });
+    if (!hasStructure) return bindings;
+
+    bool matchNode(SAstNode node, RuntimeType rt) {
+      if (node is! SNamedType) return true;
+      final name = node.name?.name;
+      final argNodes = node.typeArguments?.arguments;
+      if (name != null &&
+          node.importPrefix == null &&
+          (argNodes == null || argNodes.isEmpty) &&
+          aliasParamNames.contains(name)) {
+        final existing = bindings[name];
+        if (existing == null || existing == rt) {
+          bindings[name] = rt;
+          return true;
+        }
+        return false;
+      }
+      var targetRt = rt;
+      while (targetRt is NullableRuntimeType) {
+        targetRt = targetRt.inner;
+      }
+      if (argNodes != null &&
+          argNodes.isNotEmpty &&
+          targetRt is AppliedRuntimeType &&
+          targetRt.typeArguments.length == argNodes.length) {
+        for (var i = 0; i < argNodes.length; i++) {
+          if (!matchNode(argNodes[i], targetRt.typeArguments[i])) return false;
+        }
+      }
+      return true;
+    }
+
+    final candidates = <RuntimeType>[
+      for (final v in positionalArgs)
+        if (v is RuntimeType) v,
+      for (final v in namedArgs.values)
+        if (v is RuntimeType) v,
+    ];
+    for (final candidate in candidates) {
+      final snapshot = Map<String, RuntimeType>.of(bindings);
+      var ok = true;
+      for (final node in targetArgNodes) {
+        if (!matchNode(node, candidate)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        bindings
+          ..clear()
+          ..addAll(snapshot);
+      }
+    }
+    return bindings;
+  }
+
+  List<RuntimeType>? _aliasArgsFromInferred(
+    STypedefDeclaration alias,
+    Map<String, RuntimeType> inferred,
+  ) {
+    final aliasParams =
+        alias.typeParameters?.typeParameters ?? const <STypeParameter>[];
+    if (aliasParams.isEmpty || inferred.isEmpty) return null;
+    final result = <RuntimeType>[];
+    for (final p in aliasParams) {
+      final name = p.name?.name;
+      final value = name == null ? null : inferred[name];
+      if (value == null) return null;
+      result.add(value);
+    }
+    return result;
+  }
+
   final Map<SListLiteral, List<Object?>> _constListCache =
       <SListLiteral, List<Object?>>{};
   final Map<SVariableDeclaration, Object?> _constLocalCache =
@@ -7192,9 +7300,19 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                     aliasDecl.typeParameters?.typeParameters.length ?? 0,
                   )
                 : null;
+            final inferredArgs = evaluatedTypeArguments == null
+                ? _aliasArgsFromInferred(
+                    aliasDecl,
+                    _inferAliasArgsFromRuntimeArgs(
+                      aliasDecl,
+                      positionalArgs,
+                      namedArgs,
+                    ),
+                  )
+                : null;
             evaluatedTypeArguments = _expandTypeAliasArgs(
               aliasDecl,
-              evaluatedTypeArguments ?? ctxArgs,
+              evaluatedTypeArguments ?? inferredArgs ?? ctxArgs,
               calleeValue.typeParameterNames.length,
             );
           }
@@ -17648,9 +17766,19 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
                     aliasDecl.typeParameters?.typeParameters.length ?? 0,
                   )
                 : null;
+            final inferredArgs = rawTypeArgs == null
+                ? _aliasArgsFromInferred(
+                    aliasDecl,
+                    _inferAliasArgsFromRuntimeArgs(
+                      aliasDecl,
+                      positionalArgs,
+                      namedArgs,
+                    ),
+                  )
+                : null;
             evaluatedTypeArguments = _expandTypeAliasArgs(
               aliasDecl,
-              rawTypeArgs ?? ctxArgs,
+              rawTypeArgs ?? inferredArgs ?? ctxArgs,
               klass.typeParameterNames.length,
             );
           }

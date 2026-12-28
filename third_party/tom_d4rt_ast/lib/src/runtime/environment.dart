@@ -2893,7 +2893,9 @@ class Environment {
   // Placeholder helper to get RuntimeType - needs actual implementation
   RuntimeType? getRuntimeType(Object? value) {
     if (value is InterpretedInstance) {
-      return normalizeRuntimeType(value.valueType);
+      return normalizeRuntimeType(
+        resolveTypeParameterPlaceholders(value.valueType),
+      );
     }
     if (value is BridgedInstance) {
       if (value.typeArguments.isNotEmpty) {

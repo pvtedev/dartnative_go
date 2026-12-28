@@ -304,6 +304,12 @@ class BridgedClass implements RuntimeType {
     // Any concrete type is a subtype of a type parameter (T)
     if (other is TypeParameter) return true;
 
+    // A raw native type (e.g. a collection literal without recorded type
+    // arguments) is compared against an applied target on its base type.
+    if (other is AppliedRuntimeType) {
+      return isSubtypeOf(other.baseType, value: value);
+    }
+
     // SCD90 — every value inhabits a top type, so this has to be asked before
     // anything else and for EVERY kind of target. It sits above the
     // `other is BridgedClass` block deliberately: the old code only reached a

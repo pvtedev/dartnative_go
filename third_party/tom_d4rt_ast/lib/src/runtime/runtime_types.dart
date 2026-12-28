@@ -3760,7 +3760,8 @@ class InterpretedInstance implements RuntimeValue {
       return normalizeRuntimeType(klass);
     }
     final normalizedArgs = [
-      for (final a in arguments) normalizeRuntimeType(a),
+      for (final a in arguments)
+        normalizeRuntimeType(resolveTypeParameterPlaceholders(a)),
     ];
     final names = klass.typeParameterNames;
     var defaults = normalizedArgs.length == names.length;

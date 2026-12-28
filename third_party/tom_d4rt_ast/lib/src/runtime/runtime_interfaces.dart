@@ -425,6 +425,47 @@ RuntimeType normalizeRuntimeType(RuntimeType type) {
   return type;
 }
 
+/// Replaces unresolved [TypeParameter] placeholders with their declared bound,
+/// or `dynamic` when unbounded. Used when reifying the runtime type of an
+/// instance created from a generic body whose parameter was not explicitly
+/// instantiated.
+RuntimeType resolveTypeParameterPlaceholders(RuntimeType type) {
+  if (type is TypeParameter) {
+    final bound = type.bound;
+    return bound == null
+        ? const NamedRuntimeType('dynamic')
+        : resolveTypeParameterPlaceholders(bound);
+  }
+  if (type is NullableRuntimeType) {
+    final inner = resolveTypeParameterPlaceholders(type.inner);
+    return identical(inner, type.inner) ? type : NullableRuntimeType(inner);
+  }
+  if (type is FutureOrRuntimeType) {
+    final inner = resolveTypeParameterPlaceholders(type.inner);
+    return identical(inner, type.inner) ? type : FutureOrRuntimeType(inner);
+  }
+  if (type is AppliedRuntimeType) {
+    final base = resolveTypeParameterPlaceholders(type.baseType);
+    final args = [
+      for (final a in type.typeArguments) resolveTypeParameterPlaceholders(a),
+    ];
+    return AppliedRuntimeType(base, args);
+  }
+  if (type is RecordRuntimeType) {
+    return RecordRuntimeType(
+      positionalFieldTypes: [
+        for (final f in type.positionalFieldTypes)
+          resolveTypeParameterPlaceholders(f),
+      ],
+      namedFieldTypes: {
+        for (final e in type.namedFieldTypes.entries)
+          e.key: resolveTypeParameterPlaceholders(e.value),
+      },
+    );
+  }
+  return type;
+}
+
 /// Structural equality of runtime types, treating [TypeParameter]s as
 /// alpha-renamable by the index maps [leftVars] and [rightVars]. [nextId]
 /// supplies fresh canonical ids for type parameters introduced by nested

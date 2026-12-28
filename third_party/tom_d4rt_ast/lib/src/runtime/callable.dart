@@ -1063,10 +1063,34 @@ class InterpretedFunction implements Callable {
       // does.
       return null;
     }
-    // A type parameter stands for a type that is not bound at this point, so a
-    // comparison would be against the placeholder rather than against what the
-    // caller actually supplied.
-    if (declaredType is TypeParameter) return null;
+    // A bounded type parameter is checked against its declared bound when the
+    // bound is a simple nominal type; structural/generic recursive bounds stay
+    // permissive (the interpreter has no full F-bound subtype solver here).
+    if (declaredType is TypeParameter) {
+      final bound = declaredType.bound;
+      if (bound == null || !_isCheckableTypeParameterBound(bound)) {
+        return null;
+      }
+      var effective = bound;
+      var nullable = typeNode.isNullable;
+      if (effective is NullableRuntimeType) {
+        nullable = true;
+        effective = effective.inner;
+      }
+      if (effective.name == 'dynamic' ||
+          effective.name == 'void' ||
+          effective.name == 'Null' ||
+          effective.name == 'Object?') {
+        nullable = true;
+      }
+      return ResolvedBinding._(
+        effective,
+        effective.name,
+        nullable,
+        describedAs == null ? '' : " of '$describedAs'",
+        null,
+      );
+    }
 
     // ghissues48: a type parameter bound to a nullable type - `T` with
     // `T = int?` from `g<int?>(...)` or `typeOf<int?>` - resolves to a
@@ -1074,7 +1098,20 @@ class InterpretedFunction implements Callable {
     // the inner type, as a written `int?` annotation does.
     if (declaredType is NullableRuntimeType) {
       final inner = declaredType.inner;
-      if (inner is TypeParameter) return null;
+      if (inner is TypeParameter) {
+        final bound = inner.bound;
+        if (bound == null || !_isCheckableTypeParameterBound(bound)) {
+          return null;
+        }
+        final effective = bound is NullableRuntimeType ? bound.inner : bound;
+        return ResolvedBinding._(
+          effective,
+          effective.name,
+          true,
+          describedAs == null ? '' : " of '$describedAs'",
+          null,
+        );
+      }
       return ResolvedBinding._(
         inner,
         inner.name,
@@ -1195,6 +1232,20 @@ class InterpretedFunction implements Callable {
   /// than an early exit.
   static bool _isUncheckableTypeName(String name) =>
       name == 'dynamic' || name == 'void';
+  /// Whether a type-parameter bound is simple enough to enforce in a
+  /// parameter binding check. Applied/structural recursive bounds like
+  /// `U extends B<U?>` are left permissive.
+  static bool _isCheckableTypeParameterBound(RuntimeType bound) {
+    if (bound is NullableRuntimeType) {
+      return _isCheckableTypeParameterBound(bound.inner);
+    }
+    return bound is BridgedClass ||
+        bound is NamedRuntimeType ||
+        bound is InterpretedClass ||
+        bound is InterpretedEnum ||
+        bound is BridgedEnum;
+  }
+
 
   // DFUB5: cached structural function type for this function.
   FunctionRuntimeType? _cachedCallableRuntimeType;
@@ -2037,10 +2088,10 @@ class InterpretedFunction implements Callable {
       for (final paramName in effectiveTypeParameterNames) {
         // Only define if not already defined by type arguments above
         if (!executionEnvironment.isDefinedLocally(paramName)) {
-          // No explicit type argument: instantiate to the declared bound, or
-          // `dynamic` when the parameter is unbounded.
+          // No explicit type argument: keep an unresolved type parameter
+          // placeholder carrying the declared bound.
           final declaredBound = typeParameterBounds[paramName];
-          final fallback = declaredBound ?? const NamedRuntimeType('dynamic');
+          final fallback = TypeParameter(paramName, bound: declaredBound);
           executionEnvironment.define(paramName, fallback);
 
           if (Logger.isDebug) {
@@ -2831,6 +2882,9 @@ class InterpretedFunction implements Callable {
     // If the type argument is the same as the bound, it satisfies the constraint
     if (typeArg == bound || typeArg.name == bound.name) {
       return true;
+    }
+    if (bound is AppliedRuntimeType) {
+      return _checkTypeSatisfiesBound(typeArg, bound.baseType);
     }
 
     if (typeArg.name == 'Never') {
