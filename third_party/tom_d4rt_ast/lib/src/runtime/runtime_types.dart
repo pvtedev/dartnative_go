@@ -2095,7 +2095,18 @@ class InterpretedInstance implements RuntimeValue {
 
   /// Structural identity check for `const` instance canonicalization.
   /// Flushes any fast slots into `_fields` before comparing.
-  bool isConstIdenticalTo(InterpretedInstance other) {
+  /// Snapshot of the field names currently stored on this instance, after
+  /// flushing fast slots. Used to remember a canonical const instance's
+  /// creation-time shape across hot reloads.
+  Set<String> get fieldNamesSnapshot {
+    _flushSlotsIfNeeded();
+    return {...?_fieldsRaw?.keys};
+  }
+
+  bool isConstIdenticalTo(
+    InterpretedInstance other, {
+    Set<String>? onlyFields,
+  }) {
     // Across a hot reload the same declaration is rebuilt as a fresh class
     // object, so identity must be by declaration (module + name), not by
     // object. This only ever pairs instances canonicalized by code of the
@@ -2125,6 +2136,7 @@ class InterpretedInstance implements RuntimeValue {
     // Every field this instance has must match exactly.
     if (myFields != null && otherFields != null) {
       for (final entry in myFields.entries) {
+        if (onlyFields != null && !onlyFields.contains(entry.key)) continue;
         if (!otherFields.containsKey(entry.key)) return false;
         if (!identical(entry.value, otherFields[entry.key])) return false;
       }

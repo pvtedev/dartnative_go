@@ -411,11 +411,25 @@ class AsyncExecutionState {
   /// [completer] The completer that will complete when the function finishes.
   /// [nextStateIdentifier] The AST node representing the next state to execute.
   /// [function] The interpreted function being executed asynchronously.
+  /// Hot-reload generation of the function code that started this
+  /// execution, captured at invocation time. A frame suspended across a
+  /// reload resumes executing this older generation's code even though
+  /// the function's cell has since published newer code; calls it makes
+  /// are "active frame" calls for stale-caller dispatch (see
+  /// `InterpretedFunction._callImpl`).
+  final int invocationGeneration;
+
+  /// Call-stack depth of this state's frame while a segment runs (set on
+  /// each resumption). A call made at exactly this depth comes directly
+  /// from the segment's own code; deeper calls come from nested frames.
+  int segmentDepth = -1;
+
   AsyncExecutionState({
     required this.environment,
     required this.completer,
     required this.nextStateIdentifier,
     required this.function,
+    this.invocationGeneration = 0,
     this.lastAwaitResult,
     this.lastAwaitError,
     this.lastAwaitStackTrace,

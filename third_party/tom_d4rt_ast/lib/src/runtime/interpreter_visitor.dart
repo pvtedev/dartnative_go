@@ -785,6 +785,9 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
   final Map<SInstanceCreationExpression, Object?> _constInstanceCache =
       <SInstanceCreationExpression, Object?>{};
   final Map<String, List<InterpretedInstance>> _canonicalConstInstances = {};
+  final Expando<Set<String>> _constShapeByInstance = Expando<Set<String>>(
+    'd4rtConstShape',
+  );
   final Map<String, List<List<Object?>>> _canonicalConstLists = {};
   final Map<String, List<Map<Object?, Object?>>> _canonicalConstMaps = {};
   final Map<String, List<Set<Object?>>> _canonicalConstSets = {};
@@ -3845,8 +3848,11 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       }
     }
 
+    // Spell the failure the way the VM spells a missing operator method
+    // (`Class 'String' has no instance method '-'`): an operator call is
+    // an ordinary method dispatch on the left operand.
     throw D4rtNoSuchMethodError(
-      'NoSuchMethodError: Unsupported operator ($operator) for types ${leftOperandValue?.runtimeType} and ${rightOperandValue?.runtimeType}',
+      "NoSuchMethodError: Class '${_vmValueTypeName(leftOperandValue)}' has no instance method '$operator'.",
     );
   }
 
@@ -17411,9 +17417,20 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       'bucket=${bucket.length}',
     );
     for (final existing in bucket) {
-      if (existing.isConstIdenticalTo(created)) return existing;
+      // Compare only the fields the existing instance was created with:
+      // after a reload adds a field, slot flushing may have materialized
+      // that field as null on the pre-reload instance, and it must not
+      // defeat identity with a post-reload creation carrying the new
+      // field's initializer value.
+      if (existing.isConstIdenticalTo(
+        created,
+        onlyFields: _constShapeByInstance[existing],
+      )) {
+        return existing;
+      }
     }
     bucket.add(created);
+    _constShapeByInstance[created] = created.fieldNamesSnapshot;
     return created;
   }
 

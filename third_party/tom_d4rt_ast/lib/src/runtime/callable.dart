@@ -2784,24 +2784,33 @@ class InterpretedFunction implements Callable {
             codeGeneration > 0 &&
             codeGeneration < registry.generation;
         Object? fastResult;
-        if (exposeStaleCaller) {
-          final fastPreviousFunction = visitor.currentFunction;
-          visitor.currentFunction = this;
-          try {
+        // Keep the call-stack depth honest across the fast path: nested
+        // calls observe a depth that grows per interpreted frame, exactly
+        // as on the slow path (the active-segment dispatch in `_callImpl`
+        // and error traces both rely on it).
+        visitor.callStack.enter(_name ?? '<anonymous>');
+        try {
+          if (exposeStaleCaller) {
+            final fastPreviousFunction = visitor.currentFunction;
+            visitor.currentFunction = this;
+            try {
+              fastResult = compiled.tryInvokeExternal(
+                visitor,
+                this,
+                positionalArguments,
+              );
+            } finally {
+              visitor.currentFunction = fastPreviousFunction;
+            }
+          } else {
             fastResult = compiled.tryInvokeExternal(
               visitor,
               this,
               positionalArguments,
             );
-          } finally {
-            visitor.currentFunction = fastPreviousFunction;
           }
-        } else {
-          fastResult = compiled.tryInvokeExternal(
-            visitor,
-            this,
-            positionalArguments,
-          );
+        } finally {
+          visitor.callStack.exit();
         }
         if (!identical(fastResult, AstFastCompiler.kNotHandled)) {
           return fastResult;
@@ -2834,7 +2843,24 @@ class InterpretedFunction implements Callable {
     // 0.260 runtime tracks its own `D4rtCallStack` for error snapshots, but a
     // guest trace also needs the member/module/current-node triple.
     final previousFunction = visitor.currentFunction;
-    final callerGeneration = previousFunction?.currentCode.generation ?? 0;
+    // A resumed async segment executes the code generation that STARTED
+    // the frame, even though the function's cell may already publish a
+    // newer generation. Prefer the invocation generation captured in the
+    // async state for direct calls out of such a segment.
+    final asyncState = visitor.currentAsyncState;
+    // Depth-based directness: `callStack.enter` above already pushed this
+    // call's frame, so a call made directly by the segment's own code sits
+    // exactly one frame deeper than the segment frame recorded in the
+    // async state. Identity of `currentFunction` cannot be used — the
+    // fast-compiler path does not maintain it across nested calls.
+    final isActiveSegmentCall =
+        asyncState != null &&
+        asyncState.invocationGeneration > 0 &&
+        asyncState.segmentDepth >= 0 &&
+        callStack.depth == asyncState.segmentDepth + 1;
+    final callerGeneration = isActiveSegmentCall
+        ? asyncState.invocationGeneration
+        : previousFunction?.currentCode.generation ?? 0;
     visitor.pushCallFrame(this, initialNode: _body);
     try {
       visitor.currentFunction = this;
@@ -2844,6 +2870,7 @@ class InterpretedFunction implements Callable {
         namedArguments,
         typeArguments,
         callerGeneration: callerGeneration,
+        isActiveSegmentCall: isActiveSegmentCall,
       );
     } catch (error) {
       callStack.recordEscape(error);
@@ -2864,7 +2891,62 @@ class InterpretedFunction implements Callable {
     Map<String, Object?> namedArguments,
     List<RuntimeType>? typeArguments, {
     int callerGeneration = 0,
+    bool isActiveSegmentCall = false,
   }) {
+    // Hot reload, active-frame dispatch: a frame that was suspended at an
+    // `await` when the reload retired this function's cell (signature
+    // change or deletion) still dispatches through its stale shell in the
+    // VM. When the declaration was re-published with a new shape, the call
+    // runs the NEW body against the old call site's arguments (parameter
+    // type checks are skipped via [callerGeneration] below); when it was
+    // deleted outright, the pre-reload body still runs. Calls from frames
+    // started after the reload (including stale closures invoked fresh)
+    // keep the tombstone semantics: NoSuchMethodError.
+    final registry = visitor.declarationRegistry;
+    final cell = _cell;
+    if (cell != null &&
+        cell.isTombstoned &&
+        registry != null &&
+        isActiveSegmentCall &&
+        callerGeneration > 0 &&
+        callerGeneration < registry.generation) {
+      final successor = registry.cellFor(cell.key);
+      if (successor != null &&
+          !identical(successor, cell) &&
+          !successor.isTombstoned) {
+        return successor.shell._callImpl(
+          visitor,
+          positionalArguments,
+          namedArguments,
+          typeArguments,
+          callerGeneration: callerGeneration,
+        );
+      }
+      final preTombstoneCode = cell.preTombstoneCode;
+      if (preTombstoneCode != null) {
+        final tombstoneCode = cell.current;
+        final version = cell.version;
+        cell.restore(
+          preTombstoneCode,
+          version: version,
+          tombstoned: false,
+        );
+        try {
+          return _callImpl(
+            visitor,
+            positionalArguments,
+            namedArguments,
+            typeArguments,
+            callerGeneration: callerGeneration,
+          );
+        } finally {
+          // `tombstone` re-captures the pre-reload payload from `_current`
+          // (which the restore above set to it) before swapping the stub
+          // back in.
+          cell.tombstone(tombstoneCode);
+        }
+      }
+    }
     // Unbound generative-constructor tear-off (`C.new`, `Check<int>.new`):
     // a direct `C()` call binds a fresh instance before invoking the
     // constructor, but a tear-off value reaches _callImpl unbound and the
@@ -3052,6 +3134,7 @@ class InterpretedFunction implements Callable {
             completer: completer,
             nextStateIdentifier: initialStateIdentifier,
             function: this,
+            invocationGeneration: currentCode.generation,
           );
 
           // Handle cases where the function completes immediately
@@ -3361,6 +3444,7 @@ class InterpretedFunction implements Callable {
   ) {
     final callStack = visitor.callStack;
     callStack.enter(currentState.function._name ?? '<anonymous>');
+    currentState.segmentDepth = callStack.depth;
     try {
       return _runStateMachineSegment(visitor, currentState);
     } finally {
@@ -7961,6 +8045,7 @@ class InterpretedFunction implements Callable {
       completer: completer,
       nextStateIdentifier: first,
       function: this,
+      invocationGeneration: currentCode.generation,
     );
     visitor.currentAsyncState = state;
     try {
@@ -8271,6 +8356,7 @@ class InterpretedFunction implements Callable {
       completer: completer,
       nextStateIdentifier: initialStateIdentifier,
       function: this,
+      invocationGeneration: currentCode.generation,
       generatorStreamController: controller, // Enable generator mode
       generatorGate: gate,
     );

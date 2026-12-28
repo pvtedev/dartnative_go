@@ -332,6 +332,16 @@ class FunctionCell {
   Environment? _home;
   bool _tombstoned = false;
 
+  /// The last real payload before this cell was tombstoned.
+  ///
+  /// A frame that was active (suspended at an `await`) when the reload
+  /// retired this cell still calls through it in the VM and executes the
+  /// pre-reload code, so the retired payload is retained for that one
+  /// dispatch path. Fresh calls observe only the tombstone.
+  FunctionCode? _preTombstoneCode;
+
+  FunctionCode? get preTombstoneCode => _preTombstoneCode;
+
   /// The canonical unbound shell for this cell. Bound copies are transient and
   /// are not registered here.
   late InterpretedFunction shell;
@@ -384,18 +394,21 @@ class FunctionCell {
     _home = home;
     this.version = version;
     _tombstoned = tombstoned;
+    if (!tombstoned) _preTombstoneCode = null;
   }
 
   /// Replaces the payload with a tombstoned stub that throws
   /// [NoSuchMethodError] when invoked, without bumping [version] (a retired
   /// cell keeps its last published version).
   void tombstone(FunctionCode tombstoneCode) {
+    if (!_tombstoned) _preTombstoneCode = _current;
     _current = tombstoneCode;
     _tombstoned = true;
   }
 
   void publish(FunctionCode next, {Environment? home, int? generation}) {
     _tombstoned = false;
+    _preTombstoneCode = null;
     if (generation != null) next.generation = generation;
     if (!identical(next, _current)) {
       _current = next;
