@@ -158,7 +158,8 @@ class AsyncExecutionState {
   /// resumption read as one from the loop's initializer, never evaluated the
   /// condition and spun for ever (`for (; i < await n(); i++)`). Keyed by
   /// identity, as [doBodiesStarted] is.
-  final Set<SForStatement> forConditionsSuspended = Set<SForStatement>.identity();
+  final Set<SForStatement> forConditionsSuspended =
+      Set<SForStatement>.identity();
 
   /// A cascade's target value, memoised for the duration of that cascade.
   ///

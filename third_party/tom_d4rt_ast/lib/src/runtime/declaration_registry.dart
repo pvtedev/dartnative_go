@@ -276,7 +276,9 @@ SFormalParameterList? _sanitizeTombstoneParameters(
       SRegularFormalParameter(
         offset: 0,
         length: 0,
-        name: param.name ?? SSimpleIdentifier(offset: 0, length: 0, name: '_p$index'),
+        name:
+            param.name ??
+            SSimpleIdentifier(offset: 0, length: 0, name: '_p$index'),
         isNamed: param.isNamed,
         isRequired: param.isRequired,
       ),
@@ -1152,7 +1154,8 @@ class DeclarationRegistry {
               hasConstCtor = true;
             } else if (member is SFieldDeclaration && !member.isStatic) {
               for (final variable
-                  in member.fields?.variables ?? const <SVariableDeclaration>[]) {
+                  in member.fields?.variables ??
+                      const <SVariableDeclaration>[]) {
                 final fieldName = variable.name?.name;
                 if (fieldName != null && fieldName.isNotEmpty) {
                   instanceFields.add(fieldName);
@@ -1194,7 +1197,8 @@ class DeclarationRegistry {
           for (final member in decl.body.members) {
             if (member is SFieldDeclaration && !member.isStatic) {
               for (final variable
-                  in member.fields?.variables ?? const <SVariableDeclaration>[]) {
+                  in member.fields?.variables ??
+                      const <SVariableDeclaration>[]) {
                 final fieldName = variable.name?.name;
                 if (fieldName != null && fieldName.isNotEmpty) {
                   instanceFields.add(fieldName);
@@ -1297,7 +1301,9 @@ class DeclarationRegistry {
       }
       if (previous.hasConstConstructor &&
           previous.hasConstInstances &&
-          !previous.instanceFieldNames.every(next.instanceFieldNames.contains)) {
+          !previous.instanceFieldNames.every(
+            next.instanceFieldNames.contains,
+          )) {
         throw RuntimeD4rtException(
           "Const class cannot remove fields: "
           "Library:'${next.moduleUri}' Class: ${next.name}",
@@ -1465,14 +1471,12 @@ class DeclarationRegistry {
     });
     if (previous != null && !previous.every(memberKeys.contains)) {
       final removedOrChanged = previous.difference(memberKeys);
-      final classCell = _classCells[DeclarationKey(moduleUri, className, 'class')];
+      final classCell =
+          _classCells[DeclarationKey(moduleUri, className, 'class')];
       for (final entry in removedOrChanged) {
         final parsed = _parseShapeEntry(moduleUri, className, entry);
         if (parsed == null) continue;
-        _retireAndTombstoneFunctionCell(
-          parsed.key,
-          isStatic: parsed.isStatic,
-        );
+        _retireAndTombstoneFunctionCell(parsed.key, isStatic: parsed.isStatic);
         if (classCell != null && !parsed.isStatic) {
           final bucket = switch (parsed.key.kind) {
             'method' => '@methods',
@@ -1681,9 +1685,7 @@ class DeclarationRegistry {
           _classVariableKeys.putIfAbsent(classKey, () => {}).add(key);
         });
         if (kind == 'variable' || kind == 'static') {
-          cell.tombstone(
-            _tombstoneMessage(key, isStatic: kind == 'static'),
-          );
+          cell.tombstone(_tombstoneMessage(key, isStatic: kind == 'static'));
         }
       }
     }
@@ -1788,11 +1790,7 @@ class DeclarationRegistry {
         tombstoned: previousTombstoned,
       );
     });
-    existing.publish(
-      fresh.currentCode,
-      home: home,
-      generation: generation,
-    );
+    existing.publish(fresh.currentCode, home: home, generation: generation);
     hits++;
     swaps++;
     return existing.shell;
@@ -1868,10 +1866,7 @@ class DeclarationRegistry {
 
   /// Returns the stable class cell for [key], creating it with [initial] the
   /// first time the declaration is seen.
-  ClassCell classCellFor(
-    DeclarationKey key,
-    InterpretedClass initial,
-  ) {
+  ClassCell classCellFor(DeclarationKey key, InterpretedClass initial) {
     if (_journalOpen) {
       if (key.moduleUri.isNotEmpty) _redeclaredModules.add(key.moduleUri);
       _publishedClassesInGen.add('${key.moduleUri}#${key.qualifiedName}');
@@ -2092,9 +2087,7 @@ class DeclarationRegistry {
         }
       });
       if (key.kind == 'variable' || key.kind == 'static') {
-        cell.tombstone(
-          _tombstoneMessage(key, isStatic: key.kind == 'static'),
-        );
+        cell.tombstone(_tombstoneMessage(key, isStatic: key.kind == 'static'));
       }
     }
   }

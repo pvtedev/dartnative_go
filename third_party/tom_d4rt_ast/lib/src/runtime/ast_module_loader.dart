@@ -1069,9 +1069,7 @@ class AstModuleLoader implements ModuleContext {
         // in lib/main.dart) resolves against the reused module's URI and fails
         // to load.
         currentLibrary = previousLibrary;
-        Logger.debug(
-          '[AstModuleLoader] Reusing unchanged module: $uri',
-        );
+        Logger.debug('[AstModuleLoader] Reusing unchanged module: $uri');
         return cached;
       }
     }

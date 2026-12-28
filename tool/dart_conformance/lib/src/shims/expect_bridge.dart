@@ -183,9 +183,7 @@ void registerExpectBridges(
         // carriers/generations, proxy unwrapping), not host identical()
         // on internal carrier objects.
         if (!d4rtGuestIdentical(a, b)) {
-          _fail(
-            'Expect.identical(expected: <$a>, actual: <$b>$reason) fails.',
-          );
+          _fail('Expect.identical(expected: <$a>, actual: <$b>$reason) fails.');
         }
         return null;
       },
@@ -238,8 +236,9 @@ void registerExpectBridges(
       'approxEquals': (visitor, pos, named, typeArgs) {
         final expected = (_unwrap(pos[0]) as num).toDouble();
         final actual = (_unwrap(pos[1]) as num).toDouble();
-        var tolerance =
-            pos.length > 2 && pos[2] != null ? (_unwrap(pos[2]) as num).toDouble() : -1.0;
+        var tolerance = pos.length > 2 && pos[2] != null
+            ? (_unwrap(pos[2]) as num).toDouble()
+            : -1.0;
         final reason = pos.length > 3 ? _asReason(pos[3]) : '';
         if (tolerance < 0) {
           tolerance = (expected / 1e4).abs();
@@ -336,7 +335,9 @@ void registerExpectBridges(
         return null;
       },
       'containsAny': (visitor, pos, named, typeArgs) {
-        final needles = (_unwrap(pos[0]) as Iterable).map(_unwrap).cast<Pattern>();
+        final needles = (_unwrap(pos[0]) as Iterable)
+            .map(_unwrap)
+            .cast<Pattern>();
         final actual = _unwrap(pos[1]) as String;
         final reason = pos.length > 2 ? _asReason(pos[2]) : '';
         if (!needles.any(actual.contains)) {
@@ -347,7 +348,9 @@ void registerExpectBridges(
         return null;
       },
       'containsInOrder': (visitor, pos, named, typeArgs) {
-        final needles = (_unwrap(pos[0]) as Iterable).map(_unwrap).cast<Pattern>();
+        final needles = (_unwrap(pos[0]) as Iterable)
+            .map(_unwrap)
+            .cast<Pattern>();
         final actual = _unwrap(pos[1]) as String;
         final reason = pos.length > 2 ? _asReason(pos[2]) : '';
         var idx = 0;
@@ -366,8 +369,9 @@ void registerExpectBridges(
         final computation = pos[0];
         final check = pos.length > 1 ? pos[1] : null;
         final reason = pos.length > 2 ? _asReason(pos[2]) : '';
-        final expectedType =
-            (typeArgs != null && typeArgs.isNotEmpty) ? typeArgs.first : null;
+        final expectedType = (typeArgs != null && typeArgs.isNotEmpty)
+            ? typeArgs.first
+            : null;
         return _expectThrows(
           visitor,
           computation,
@@ -385,8 +389,9 @@ void registerExpectBridges(
           _invokeCallable(visitor, computation, const []);
           return null;
         }
-        final expectedType =
-            (typeArgs != null && typeArgs.isNotEmpty) ? typeArgs.first : null;
+        final expectedType = (typeArgs != null && typeArgs.isNotEmpty)
+            ? typeArgs.first
+            : null;
         return _expectThrows(
           visitor,
           computation,
@@ -484,120 +489,128 @@ void registerExpectBridges(
     'package:expect/async_helper.dart',
     'package:async_helper/async_helper.dart',
   ]) {
-    runner.registerTopLevelFunction(
-      'asyncStart',
-      (visitor, pos, named, typeArgs) {
-        final count = pos.isNotEmpty && pos[0] != null ? _unwrap(pos[0]) as int : 1;
-        asyncTracker.start(count);
-        return null;
-      },
-      asyncLib,
-    );
-    runner.registerTopLevelFunction(
-      'asyncEnd',
-      (visitor, pos, named, typeArgs) {
-        asyncTracker.end();
-        return null;
-      },
-      asyncLib,
-    );
-    runner.registerTopLevelFunction(
-      'asyncSuccess',
-      (visitor, pos, named, typeArgs) {
-        asyncTracker.end();
-        return null;
-      },
-      asyncLib,
-    );
-    runner.registerTopLevelFunction(
-      'asyncTest',
-      (visitor, pos, named, typeArgs) {
-        asyncTracker.start();
-        final res = _invokeCallable(visitor, pos[0], const []);
-        if (res is Future) {
-          return res.then((_) => asyncTracker.end());
-        }
-        asyncTracker.end();
-        return Future<void>.value();
-      },
-      asyncLib,
-    );
-    runner.registerTopLevelFunction(
-      'asyncExpectThrows',
-      (visitor, pos, named, typeArgs) {
-        asyncTracker.start();
-        final expectedType =
-            (typeArgs != null && typeArgs.isNotEmpty) ? typeArgs.first : null;
-        final reason = pos.length > 1 ? _asReason(pos[1]) : '';
-        final rawFuture = _unwrap(pos[0]);
-        if (rawFuture is! Future) {
-          _fail('asyncExpectThrows expected a Future, got $rawFuture');
-        }
-        return rawFuture.then<Object?>(
-          (val) {
+    runner.registerTopLevelFunction('asyncStart', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      final count = pos.isNotEmpty && pos[0] != null
+          ? _unwrap(pos[0]) as int
+          : 1;
+      asyncTracker.start(count);
+      return null;
+    }, asyncLib);
+    runner.registerTopLevelFunction('asyncEnd', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      asyncTracker.end();
+      return null;
+    }, asyncLib);
+    runner.registerTopLevelFunction('asyncSuccess', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      asyncTracker.end();
+      return null;
+    }, asyncLib);
+    runner.registerTopLevelFunction('asyncTest', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      asyncTracker.start();
+      final res = _invokeCallable(visitor, pos[0], const []);
+      if (res is Future) {
+        return res.then((_) => asyncTracker.end());
+      }
+      asyncTracker.end();
+      return Future<void>.value();
+    }, asyncLib);
+    runner.registerTopLevelFunction('asyncExpectThrows', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      asyncTracker.start();
+      final expectedType = (typeArgs != null && typeArgs.isNotEmpty)
+          ? typeArgs.first
+          : null;
+      final reason = pos.length > 1 ? _asReason(pos[1]) : '';
+      final rawFuture = _unwrap(pos[0]);
+      if (rawFuture is! Future) {
+        _fail('asyncExpectThrows expected a Future, got $rawFuture');
+      }
+      return rawFuture.then<Object?>(
+        (val) {
+          _fail(
+            'asyncExpectThrows$reason: Future completed with value <$val> instead of throwing.',
+          );
+        },
+        onError: (Object error, StackTrace st) {
+          final actual = _unwrapThrown(error);
+          if (actual is ConformanceExpectException) throw actual;
+          if (expectedType != null &&
+              !_valueMatchesRuntimeType(visitor, actual, expectedType)) {
             _fail(
-              'asyncExpectThrows$reason: Future completed with value <$val> instead of throwing.',
+              'asyncExpectThrows<${expectedType.name}>$reason: '
+              'got <$actual> (${actual.runtimeType}).',
             );
-          },
-          onError: (Object error, StackTrace st) {
-            final actual = _unwrapThrown(error);
-            if (actual is ConformanceExpectException) throw actual;
-            if (expectedType != null &&
-                !_valueMatchesRuntimeType(visitor, actual, expectedType)) {
-              _fail(
-                'asyncExpectThrows<${expectedType.name}>$reason: '
-                'got <$actual> (${actual.runtimeType}).',
-              );
-            }
-            asyncTracker.end();
-            return actual;
-          },
-        );
-      },
-      asyncLib,
-    );
-    runner.registerTopLevelFunction(
-      'asyncExpectThrowsWhen',
-      (visitor, pos, named, typeArgs) {
-        final condition = identical(_unwrap(pos[0]), true);
-        final rawFuture = _unwrap(pos[1]);
-        if (rawFuture is! Future) {
-          _fail('asyncExpectThrowsWhen expected a Future, got $rawFuture');
-        }
-        if (!condition) {
-          asyncTracker.start();
-          return rawFuture.then<Object?>((_) {
-            asyncTracker.end();
-            return null;
-          });
-        }
+          }
+          asyncTracker.end();
+          return actual;
+        },
+      );
+    }, asyncLib);
+    runner.registerTopLevelFunction('asyncExpectThrowsWhen', (
+      visitor,
+      pos,
+      named,
+      typeArgs,
+    ) {
+      final condition = identical(_unwrap(pos[0]), true);
+      final rawFuture = _unwrap(pos[1]);
+      if (rawFuture is! Future) {
+        _fail('asyncExpectThrowsWhen expected a Future, got $rawFuture');
+      }
+      if (!condition) {
         asyncTracker.start();
-        final expectedType =
-            (typeArgs != null && typeArgs.isNotEmpty) ? typeArgs.first : null;
-        final reason = pos.length > 2 ? _asReason(pos[2]) : '';
-        return rawFuture.then<Object?>(
-          (val) {
+        return rawFuture.then<Object?>((_) {
+          asyncTracker.end();
+          return null;
+        });
+      }
+      asyncTracker.start();
+      final expectedType = (typeArgs != null && typeArgs.isNotEmpty)
+          ? typeArgs.first
+          : null;
+      final reason = pos.length > 2 ? _asReason(pos[2]) : '';
+      return rawFuture.then<Object?>(
+        (val) {
+          _fail('asyncExpectThrowsWhen$reason: Future completed with <$val>.');
+        },
+        onError: (Object error, StackTrace st) {
+          final actual = _unwrapThrown(error);
+          if (actual is ConformanceExpectException) throw actual;
+          if (expectedType != null &&
+              !_valueMatchesRuntimeType(visitor, actual, expectedType)) {
             _fail(
-              'asyncExpectThrowsWhen$reason: Future completed with <$val>.',
+              'asyncExpectThrowsWhen<${expectedType.name}>$reason: '
+              'got <$actual>.',
             );
-          },
-          onError: (Object error, StackTrace st) {
-            final actual = _unwrapThrown(error);
-            if (actual is ConformanceExpectException) throw actual;
-            if (expectedType != null &&
-                !_valueMatchesRuntimeType(visitor, actual, expectedType)) {
-              _fail(
-                'asyncExpectThrowsWhen<${expectedType.name}>$reason: '
-                'got <$actual>.',
-              );
-            }
-            asyncTracker.end();
-            return actual;
-          },
-        );
-      },
-      asyncLib,
-    );
+          }
+          asyncTracker.end();
+          return actual;
+        },
+      );
+    }, asyncLib);
   }
 
   // `package:expect/variations.dart` (Dart VM sound null safety defaults).
@@ -607,7 +620,11 @@ void registerExpectBridges(
     assertsEnabled = true;
     return true;
   }());
-  runner.registerGlobalVariable('enabledAsserts', assertsEnabled, variationsLib);
+  runner.registerGlobalVariable(
+    'enabledAsserts',
+    assertsEnabled,
+    variationsLib,
+  );
   runner.registerGlobalVariable('unsoundNullSafety', false, variationsLib);
   runner.registerGlobalVariable('jsNumbers', false, variationsLib);
   runner.registerGlobalGetter('readableTypeStrings', () => true, variationsLib);
@@ -749,7 +766,9 @@ Object? _invokeCallable(
   if (fn is Function) {
     return Function.apply(fn, positional);
   }
-  throw RuntimeD4rtException('Expected callable function, got ${fn.runtimeType}');
+  throw RuntimeD4rtException(
+    'Expected callable function, got ${fn.runtimeType}',
+  );
 }
 
 bool _interpEquals(InterpreterVisitor visitor, Object? a, Object? b) {
