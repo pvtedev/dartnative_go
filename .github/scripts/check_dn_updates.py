@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check for new DartNative (`dn`) SDK releases, plugin updates, and new plugins.
+"""Fast pre-check for new DartNative (`dn`) SDK releases and tracked plugin updates.
 
-Reads the repository's lockfiles and workflow pins, queries `dn releases`,
-`dn pub outdated --json`, `dartpub.dev`, and `pub.dev`, and writes structured
-JSON and Markdown reports (plus optional GitHub Actions outputs).
+Reads the repository's lockfiles and version pins, runs `dn releases` and
+`dn pub outdated --json`, and writes structured JSON/Markdown reports plus
+optional GitHub Actions outputs.
 
 Stdlib only — requires no pip packages.
 """
@@ -17,9 +17,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -254,7 +251,6 @@ def query_dn_pub_outdated(repo: Path) -> tuple[dict[str, dict[str, str]], str | 
     rc, out, err = run_cmd(["dn", "pub", "outdated", "--json"], repo, timeout=180)
     if rc != 0:
         return {}, (err or out or f"dn pub outdated exited {rc}").strip()
-    # Extract the JSON object even if `dn` printed status lines before it.
     start = out.find("{")
     if start < 0:
         return {}, "dn pub outdated --json did not return JSON"
@@ -276,124 +272,6 @@ def query_dn_pub_outdated(repo: Path) -> tuple[dict[str, dict[str, str]], str | 
         if entry:
             results[name] = entry
     return results, None
-
-
-def http_get_json(url: str, timeout: int = 20) -> tuple[Any | None, str | None]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "dartnative-go-release-bot/1.0",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw), None
-    except urllib.error.HTTPError as exc:
-        return None, f"HTTP {exc.code} for {url}"
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-
-
-def extract_latest_from_pub_api(payload: Any) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-    latest = payload.get("latest")
-    if isinstance(latest, dict) and latest.get("version"):
-        return str(latest["version"])
-    if isinstance(latest, str) and latest:
-        return latest
-    for key in ("version", "latestVersion", "latest_version"):
-        if payload.get(key):
-            return str(payload[key])
-    versions = payload.get("versions")
-    if isinstance(versions, list) and versions:
-        extracted: list[str] = []
-        for item in versions:
-            if isinstance(item, dict) and item.get("version"):
-                extracted.append(str(item["version"]))
-            elif isinstance(item, str):
-                extracted.append(item)
-        stable = [v for v in extracted if not is_prerelease(v)]
-        pool = stable or extracted
-        if pool:
-            pool.sort(key=lambda v: parse_semver(v) or (0, 0, 0, 0, v), reverse=True)
-            return pool[0]
-    return None
-
-
-def fetch_dartpub_catalog(owner: str = "DartNative") -> tuple[list[dict[str, Any]], list[str]]:
-    """Fetch published plugins from dartpub.dev/api/plugins."""
-    plugins: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    seen: set[str] = set()
-
-    for page in range(1, 11):
-        params = urllib.parse.urlencode({"owner": owner, "limit": 100, "page": page, "status": "published"})
-        url = f"https://dartpub.dev/api/plugins?{params}"
-        data, err = http_get_json(url)
-        if err or data is None:
-            warnings.append(f"dartpub.dev catalog page {page}: {err}")
-            break
-        items: list[Any]
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            items = (
-                data.get("plugins")
-                or data.get("data")
-                or data.get("items")
-                or data.get("results")
-                or []
-            )
-        else:
-            items = []
-
-        if not items:
-            break
-
-        added_this_page = 0
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            name = item.get("name") or item.get("package") or item.get("slug")
-            if not name or name in seen:
-                continue
-            seen.add(str(name))
-            plugins.append(item)
-            added_this_page += 1
-
-        if added_this_page == 0 or len(items) < 100:
-            break
-
-    return plugins, warnings
-
-
-def query_registry_version(name: str, host_url: str | None) -> tuple[str | None, str, str | None]:
-    """Query dartpub.dev or pub.dev for a package's latest stable version."""
-    is_dartpub = bool(host_url and "dartpub.dev" in host_url) or name.startswith("dartnative_")
-    urls: list[tuple[str, str]]
-    if is_dartpub:
-        urls = [
-            (f"https://dartpub.dev/api/packages/{urllib.parse.quote(name)}", "dartpub.dev"),
-            (f"https://dartpub.dev/api/plugins/{urllib.parse.quote(name)}", "dartpub.dev"),
-        ]
-    else:
-        urls = [
-            (f"https://pub.dev/api/packages/{urllib.parse.quote(name)}", "pub.dev"),
-            (f"https://dartpub.dev/api/packages/{urllib.parse.quote(name)}", "dartpub.dev"),
-        ]
-
-    last_err: str | None = None
-    for url, source in urls:
-        payload, err = http_get_json(url)
-        if err is None and payload is not None:
-            ver = extract_latest_from_pub_api(payload)
-            if ver:
-                return ver, source, None
-        last_err = err
-    return None, urls[0][1], last_err
 
 
 def build_report(
@@ -425,7 +303,6 @@ def build_report(
     if target_dn_release and dn_current and target_dn_release != dn_current:
         dn_changed = True
 
-    # Detect pin drift across lockfile, version.json, version.dart, and workflows
     pin_sources: dict[str, str | None] = {
         "dn_plugins.lock": dn_lock_ver,
         "version.json": version_json_ver,
@@ -440,89 +317,40 @@ def build_report(
     }
     dn_pin_drift = bool(drifted_pins)
 
-    # 2. Check existing plugins via `dn pub outdated --json`
+    # 2. Check tracked plugins via `dn pub outdated --json` (fast, single call)
     outdated_map: dict[str, dict[str, str]] = {}
     if not skip_dn and not offline:
         outdated_map, outdated_err = query_dn_pub_outdated(repo)
         if outdated_err:
             warnings.append(f"dn pub outdated: {outdated_err}")
 
-    # 3. Query dartpub.dev catalog for first-party plugins + new discoveries
-    catalog_by_name: dict[str, dict[str, Any]] = {}
-    new_plugins: list[dict[str, Any]] = []
-    if not offline:
-        catalog, cat_warnings = fetch_dartpub_catalog(owner="DartNative")
-        warnings.extend(cat_warnings)
-        for item in catalog:
-            name = str(item.get("name") or item.get("package") or item.get("slug") or "")
-            if not name:
-                continue
-            catalog_by_name[name] = item
-            status = str(item.get("status") or "published").lower()
-            if status == "archived":
-                continue
-            if (
-                name.startswith("dartnative_")
-                and name not in tracked_plugins
-                and name not in CORE_PACKAGES
-            ):
-                ver = extract_latest_from_pub_api(item) or "unknown"
-                new_plugins.append(
-                    {
-                        "name": name,
-                        "version": str(ver),
-                        "tagline": str(item.get("tagline") or item.get("description") or "")[:160],
-                        "source": "dartpub.dev",
-                    }
-                )
-
-    # 4. Compute plugin updates
     plugin_updates: list[dict[str, Any]] = []
     for name in sorted(tracked_plugins):
         if name in CORE_PACKAGES or name in VENDORED_SKIP:
             continue
 
+        out_entry = outdated_map.get(name)
+        if not out_entry:
+            continue
+
         is_first_party = name in dn_plugins or name.startswith("dartnative_")
         lock_entry = pubspec_lock.get(name, {})
-        current_ver = dn_plugins.get(name) or lock_entry.get("version")
-        host_url = lock_entry.get("url")
+        current_ver = dn_plugins.get(name) or lock_entry.get("version") or out_entry.get("current")
 
         candidates: list[tuple[str, str]] = []
-
-        # From `dn pub outdated --json`
-        out_entry = outdated_map.get(name)
-        if out_entry:
-            for field in ("latest", "resolvable", "upgradable"):
-                v = out_entry.get(field)
-                if v and not is_prerelease(v):
-                    candidates.append((v, f"dn pub outdated ({field})"))
-
-        # From dartpub.dev catalog
-        cat_item = catalog_by_name.get(name)
-        cat_ver = extract_latest_from_pub_api(cat_item) if cat_item else None
-        if cat_ver and not is_prerelease(cat_ver):
-            candidates.append((cat_ver, "dartpub.dev catalog"))
-
-        # Direct registry query for non-catalog packages or if catalog lacked a version
-        if not offline and not cat_ver:
-            reg_ver, reg_src, reg_err = query_registry_version(name, host_url)
-            if reg_ver and not is_prerelease(reg_ver):
-                candidates.append((reg_ver, reg_src))
-            elif reg_err and not out_entry:
-                warnings.append(f"{name}: {reg_err}")
-
+        for field in ("latest", "resolvable", "upgradable"):
+            v = out_entry.get(field)
+            if v and not is_prerelease(v):
+                candidates.append((v, f"dn pub outdated ({field})"))
         if not candidates:
             continue
 
-        # Pick highest version
         candidates.sort(key=lambda pair: parse_semver(pair[0]) or (0, 0, 0, 0, pair[0]), reverse=True)
         best_ver, best_src = candidates[0]
 
         if is_newer(best_ver, current_ver):
-            upgradable_ver = out_entry.get("upgradable") if out_entry else None
-            constraint_bump = bool(
-                upgradable_ver and is_newer(best_ver, upgradable_ver)
-            )
+            upgradable_ver = out_entry.get("upgradable")
+            constraint_bump = bool(upgradable_ver and is_newer(best_ver, upgradable_ver))
             plugin_updates.append(
                 {
                     "name": name,
@@ -535,20 +363,13 @@ def build_report(
                 }
             )
 
-    # Trigger automated runs for SDK releases, non-workflow pin drift, or
-    # tracked plugin updates. Untracked new plugins and `.github/workflows/`-only
-    # drift are still reported in the markdown summary without causing repeated
-    # 3-day cron runs when using default GITHUB_TOKEN (which cannot push workflow
-    # file edits).
-    code_pin_drift = any(
-        not src.startswith(".github/workflows/") for src in drifted_pins
-    )
+    code_pin_drift = any(not src.startswith(".github/workflows/") for src in drifted_pins)
     has_updates = bool(dn_changed or code_pin_drift or plugin_updates)
 
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     if dn_changed and dn_latest:
         branch_suffix = f"dn-{dn_latest}"
-    elif dn_pin_drift and expected_dn and not plugin_updates:
+    elif code_pin_drift and expected_dn and not plugin_updates:
         branch_suffix = f"dn-sync-{expected_dn}"
     else:
         branch_suffix = f"plugins-{today}"
@@ -556,12 +377,10 @@ def build_report(
     summary_parts: list[str] = []
     if dn_changed:
         summary_parts.append(f"DartNative {dn_current} -> {dn_latest}")
-    elif dn_pin_drift:
+    elif code_pin_drift:
         summary_parts.append(f"sync DartNative pin -> {expected_dn}")
     if plugin_updates:
         summary_parts.append(f"{len(plugin_updates)} plugin update(s)")
-    if new_plugins:
-        summary_parts.append(f"{len(new_plugins)} new plugin(s) discovered")
     summary_line = ", ".join(summary_parts) if summary_parts else "No updates found"
 
     return {
@@ -581,7 +400,6 @@ def build_report(
             "available_releases": dn_info.get("available", [])[:15],
         },
         "plugin_updates": plugin_updates,
-        "new_plugins": sorted(new_plugins, key=lambda x: x["name"]),
         "warnings": warnings,
     }
 
@@ -617,7 +435,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| `{src}` | `{ver}` | `{dn['latest']}` |")
         lines.append("")
 
-    lines.append("## Outdated Plugins")
+    lines.append("## Outdated Tracked Plugins")
     lines.append("")
     if report["plugin_updates"]:
         lines.extend(
@@ -633,22 +451,6 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
     else:
         lines.append("_No outdated tracked plugins detected._")
-    lines.append("")
-
-    lines.append("## Newly Discovered First-Party Plugins (`dartpub.dev`)")
-    lines.append("")
-    if report["new_plugins"]:
-        lines.extend(
-            [
-                "| Plugin | Latest Version | Description |",
-                "| :--- | :--- | :--- |",
-            ]
-        )
-        for p in report["new_plugins"]:
-            desc = p["tagline"].replace("|", "\\|")
-            lines.append(f"| `{p['name']}` | `{p['version']}` | {desc} |")
-    else:
-        lines.append("_No new first-party `dartnative_*` plugins discovered._")
     lines.append("")
 
     if report["warnings"]:
@@ -670,7 +472,6 @@ def write_github_output(path: Path, report: dict[str, Any]) -> None:
         "dn_changed": "true" if dn["changed"] else "false",
         "dn_pin_drift": "true" if dn["pin_drift"] else "false",
         "plugin_updates_count": str(len(report["plugin_updates"])),
-        "new_plugins_count": str(len(report["new_plugins"])),
         "branch_suffix": report["branch_suffix"],
         "summary_line": report["summary_line"],
     }
@@ -688,7 +489,7 @@ def main(argv: list[str]) -> int:
         default=None,
         help="Optional explicit DartNative SDK version to target instead of latest",
     )
-    parser.add_argument("--offline", action="store_true", help="Skip HTTP registry queries")
+    parser.add_argument("--offline", action="store_true", help="Skip `dn pub outdated`")
     parser.add_argument("--skip-dn", action="store_true", help="Skip invoking the `dn` CLI")
     parser.add_argument("--json-out", default=None, help="Write JSON report to this file")
     parser.add_argument("--markdown-out", default=None, help="Write Markdown report to this file")

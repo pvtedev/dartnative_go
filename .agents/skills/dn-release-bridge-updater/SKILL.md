@@ -109,23 +109,11 @@ dn pub outdated --json
 dn pub outdated
 ```
 
-### 2.2 Query registries directly for newer constraints & newly published plugins
+### 2.2 Check tracked plugin constraints
 
-- **DartNative plugin catalog (`dartpub.dev`)**:
-  ```bash
-  curl -fsSL "https://dartpub.dev/api/plugins?owner=DartNative&limit=100&page=1"
-  curl -fsSL "https://dartpub.dev/api/plugins?limit=100&page=1"
-  ```
-- **Single package metadata on `dartpub.dev` / `pub.dev`**:
-  ```bash
-  curl -fsSL "https://dartpub.dev/api/packages/<pkg>"
-  curl -fsSL "https://pub.dev/api/packages/<pkg>"
-  ```
-- Compare every package in `pubspec.yaml` (between `# == Supported plugins starts ===` and `# == Supported plugins ends ===`, plus `dartnative_live_activities`, `quick_actions_kit`, `local_auth_kit`) against the latest stable versions.
-- If a plugin released a newer **compatible** version, `dn pub upgrade` will pick it up.
-- If a plugin released a newer **minor/major** version outside its current caret constraint in `pubspec.yaml` (e.g., `^0.1.0` -> `^0.2.0` or `^1.0.0` -> `^2.0.0`):
-  - Inspect its changelog/API surface first (skip `riverpod` if it would break `third_party/riverpod`).
-  - Bump the constraint in `pubspec.yaml` when safe and compatible with the current `dn` SDK.
+Compare packages reported by `dn pub outdated --json` against `pubspec.yaml` (skip `riverpod` so `third_party/riverpod` stays intact):
+- Compatible updates are resolved automatically by `dn pub upgrade`.
+- If a tracked plugin released a newer minor/major version outside its caret constraint in `pubspec.yaml`, bump the constraint only when safe and compatible with the current `dn` SDK.
 
 ### 2.3 Resolve & upgrade dependencies
 
@@ -141,24 +129,12 @@ This updates:
 - `lib/dartnative_plugin_registrant.dart`
 - `.dart_tool/package_config.json`
 
-Also refresh `playground/` (it has its own `pubspec.yaml` and `dn_plugins.lock` outside the root workspace):
+Also refresh `playground/` (it has its own `pubspec.yaml` and `dn_plugins.lock` outside the root workspace), then revert any machine-specific generated paths:
 
 ```bash
 (cd playground && dn pub upgrade && dn pub get)
+git checkout -- playground/android/local.properties playground/ios/DartNative/Generated.xcconfig playground/ios/DartNative/dn_export_environment.sh 2>/dev/null || true
 ```
-
-### 2.4 Policy for newly discovered first-party plugins
-
-`check_dn_updates.py` already queries `dartpub.dev/api/plugins` and lists every untracked first-party `dartnative_*` plugin with its latest version and description in `update_report.md`.
-
-- **During an automated SDK or existing-plugin upgrade run**: Do **NOT** waste turns querying or onboarding all untracked plugins (many are codegen tools like `dartnative_hive_generator`/`dartnative_intl` or require native API keys/entitlements like `dartnative_google_maps`/`dartnative_revenuecat`). Simply include the table of newly discovered plugins under a **"Newly Discovered Plugins (Manual Review Recommended)"** section in `.dn_bot_pr_summary.md`.
-- **Only when explicitly asked to onboard a specific new plugin**:
-  1. Add it to `pubspec.yaml` under `# == Supported plugins starts ===`.
-  2. Run `dn pub get` (verifying `dn_plugins.lock` and `lib/dartnative_plugin_registrant.dart` update cleanly).
-  3. Add its module entry to `buildkit.yaml`.
-  4. Add its barrel URI(s) to `kAstBridgedLibraries` in `lib/src/cli/packaging/ast_builder.dart`.
-  5. Add a row to `SUPPORTED_PLUGINS.md` (alphabetical order in `## DartNative`).
-  6. Run a **full** bridge regeneration (`dart run tool/d4rtgen_ast.dart`) so `dartscript.b.dart` and `relaxers.b.dart` register the new module.
 
 ---
 
@@ -240,28 +216,18 @@ Remember: `dn analyze` exits non-zero on pre-existing warnings/info lints. The C
 | `tom_d4rt_generator` itself crashes or emits systematically broken code across many modules | Inspect `third_party/tom_d4rt_generator/` only if a clean `DN-PATCH` in `tool/d4rtgen_ast.dart` cannot express the fix; prefer `DN-PATCH` for package-specific quirks. |
 | Failing unit/runner/plugin tests after bridge regeneration | Inspect the failing test and bridge wrapper; fix either the post-fix in `tool/d4rtgen_ast.dart`, proxy wrapper in `lib/src/interpreter/ast/`, or outdated test expectation if an upstream API intentionally changed. |
 
-### 5.3 Prove every post-fix is reproducible & idempotent
+### 5.3 Fast, reproducible verification loop (avoid wasting CI time)
 
-After adding or updating any `DN-PATCH` in `tool/d4rtgen_ast.dart`:
+Full `dart run tool/d4rtgen_ast.dart` (~3 min), full `dn analyze` (~65s), and full `dn test test/` (~2.5 min) are expensive. Follow this fast loop:
 
-1. **Re-run the generator** on the affected module (or full set):
-   ```bash
-   dart run tool/d4rtgen_ast.dart --module <affected_module>
-   # or full:
-   dart run tool/d4rtgen_ast.dart
-   ```
-2. **Verify `dn analyze` has zero `error •` lines.**
-3. **Run the full host test suite:**
-   ```bash
-   dn test test/ --reporter expanded
-   ```
-   Key suites that MUST pass:
-   - `test/unit/supported_plugins_doc_test.dart`
-   - `test/unit/d4rtgen_select_test.dart`
-   - `test/plugins/`
-   - `test/runner/`
-   - `test/server/`
-4. **Verify idempotency:** Re-running `dart run tool/d4rtgen_ast.dart --module <affected_module>` (or `--changed`) must produce zero diff (`git diff lib/src/interpreter/ast/`).
+1. **While iterating on a `DN-PATCH` in `tool/d4rtgen_ast.dart`**:
+   - Regenerate ONLY the affected module: `dart run tool/d4rtgen_ast.dart --module <affected_module>` (or apply/test on the single failing file).
+   - Check ONLY the affected file(s) with `dn analyze lib/src/interpreter/ast/<file>.b.dart` (~5s instead of 65s).
+2. **Once all `DN-PATCH` rules are finalized**:
+   - Run full `dart run tool/d4rtgen_ast.dart` **ONCE** (do NOT run a second full regeneration just to verify timestamps — `tom_d4rt_generator` always updates the `// Generated:` timestamp header).
+   - Run targeted tests for the specific failing suites (e.g. `dn test test/unit/supported_plugins_doc_test.dart test/playground/playground_headless_test.dart`).
+3. **In CI (`dn-release-bot.yml`)**: Do **NOT** run the entire `test/` suite inside OpenCode — the workflow's independent verification step runs `dn analyze` + `run_dn_host_tests.py test/` immediately after you finish (with an automatic repair pass if anything fails).
+4. **When running manually (outside CI)**: Run `dn analyze` (0 `error •` lines) and `python3 .github/scripts/run_dn_host_tests.py test/` once at the end.
 
 ---
 
