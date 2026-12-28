@@ -82,6 +82,7 @@ env:
   GH_REPO: ${{ github.repository }}
   DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
   DN_BOT_STATUS_BRANCH: bot/dn-status
+  DN_BOT_DISABLE_STATUS: "true"
 
 jobs:
   task:
@@ -218,7 +219,7 @@ jobs:
           export PATH="$HOME/zero/bin:$HOME/.dngo/bin:$PATH"
           bash .github/scripts/setup_dn_env.sh pub-get
 
-      - name: Install & configure OpenCode CLI
+      - name: Install & configure OpenCode 2 CLI + remote pairing
         id: opencode-cfg
         env:
           SETUP_DN_SDK: ${{ steps.cfg.outputs.setup_dn_sdk }}
@@ -232,15 +233,9 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
-            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
-            npm install --global @opencode/cli
-          fi
-          if [ -d "$HOME/.opencode/bin" ]; then
-            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.opencode/bin:$PATH"
-          fi
-          opencode --version
+          chmod +x .github/scripts/opencode_ci.sh
+          bash .github/scripts/opencode_ci.sh install
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 
           available_opencode="$(opencode models opencode 2>/dev/null || true)"
           pick_first_match() {
@@ -294,10 +289,12 @@ jobs:
           {
             "\$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
-              "dartnative": {
-                "type": "local",
-                "command": ["${PWD}/.dart_tool/dartnative_mcp"],
-                "enabled": true
+              "servers": {
+                "dartnative": {
+                  "type": "local",
+                  "command": ["${PWD}/.dart_tool/dartnative_mcp"],
+                  "enabled": true
+                }
               }
             },
             "permissions": [
@@ -314,8 +311,10 @@ jobs:
           {
             "$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
-              "dartnative": {
-                "enabled": false
+              "servers": {
+                "dartnative": {
+                  "enabled": false
+                }
               }
             },
             "permissions": [
@@ -328,6 +327,8 @@ jobs:
           }
           EOF
           fi
+
+          bash .github/scripts/opencode_ci.sh pair-remote
 
           python3 .github/scripts/bot_progress.py emit \
             --workflow-type task \
@@ -432,9 +433,7 @@ jobs:
           ## Rules
           1. Complete the task cleanly and verify your changes (run relevant tests/checks${VERIFY_CMD:+, including: \`${VERIFY_CMD}\`}).
           2. Write a concise Markdown summary of what you changed, what passed, and any remaining TODOs to \`.dn_bot_pr_summary.md\`.
-          3. Progress reporting (keep it brief — do NOT spam): emit AT MOST 3–4 milestone lines total using:
-             [DN_BOT] STEP=run_task STATUS=progress PCT=<30-75> MSG=<concise summary of milestone>
-          4. Do NOT edit \`opencode.json\`, do NOT run \`git push\`, and do NOT create a PR — the workflow automatically commits periodic snapshots during execution, commits any remaining edits at the end, and handles PR/branch publishing.
+          3. Do NOT edit \`opencode.json\`, do NOT run \`git push\`, and do NOT create a PR — the workflow automatically commits periodic snapshots during execution, commits any remaining edits at the end, and handles PR/branch publishing.
           EOF
 
           snap_args=()
@@ -442,20 +441,14 @@ jobs:
             snap_args=(
               --snapshot-interval "$SNAPSHOT_SEC"
               --snapshot-branch "$BOT_BRANCH"
-              --snapshot-push
             )
           fi
 
-          python3 .github/scripts/bot_progress.py run-opencode \
-            --workflow-type task \
+          bash .github/scripts/opencode_ci.sh run-direct \
             --model "$OPENCODE_MODEL" \
             --fallbacks "$OPENCODE_FALLBACKS" \
             --prompt-file .dn_bot_prompt.txt \
-            --log opencode.log \
-            --events-log opencode.events.jsonl \
-            --idle-timeout 900 \
             --max-runtime "$MAX_RUNTIME_SEC" \
-            --publish-interval 45 \
             "${snap_args[@]}"
 
           python3 .github/scripts/bot_progress.py emit \

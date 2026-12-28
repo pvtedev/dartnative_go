@@ -791,6 +791,8 @@ def run_single_model(
 
 
 def cmd_emit(args: argparse.Namespace) -> int:
+    if os.environ.get("DN_BOT_DISABLE_STATUS", "").lower() in ("1", "true", "yes"):
+        return 0
     state = default_state(args.workflow_type) if args.reset else load_state(args.workflow_type)
     if args.action:
         record_action(state, args.tool or "workflow", args.action, ok=args.ok)

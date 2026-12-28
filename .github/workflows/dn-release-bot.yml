@@ -84,6 +84,7 @@ env:
   GH_REPO: ${{ github.repository }}
   DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
   DN_BOT_STATUS_BRANCH: bot/dn-status
+  DN_BOT_DISABLE_STATUS: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
 
 jobs:
   update:
@@ -547,23 +548,16 @@ jobs:
               --msg "Pre-check found issues (analyze_ok=${analyze_ok}, tests_ok=${tests_ok}); handing off to OpenCode"
           fi
 
-      - name: Install OpenCode CLI
+      - name: Install OpenCode 2 CLI
         if: >-
           (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true' && steps.prebuild.outputs.needs_ai == 'true') ||
           (steps.cfg.outputs.is_resume == 'true' && steps.resume.outputs.needs_repair == 'true')
         run: |
           set -euo pipefail
-          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
-            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
-            npm install --global @opencode/cli
-          fi
-          if [ -d "$HOME/.opencode/bin" ]; then
-            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.opencode/bin:$PATH"
-          fi
-          opencode --version
+          chmod +x .github/scripts/opencode_ci.sh
+          bash .github/scripts/opencode_ci.sh install
 
-      - name: Configure OpenCode for CI
+      - name: Configure OpenCode 2 & print remote pairing code
         id: opencode-cfg
         if: >-
           (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true' && steps.prebuild.outputs.needs_ai == 'true') ||
@@ -626,10 +620,12 @@ jobs:
           {
             "\$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
-              "dartnative": {
-                "type": "local",
-                "command": ["${PWD}/.dart_tool/dartnative_mcp"],
-                "enabled": true
+              "servers": {
+                "dartnative": {
+                  "type": "local",
+                  "command": ["${PWD}/.dart_tool/dartnative_mcp"],
+                  "enabled": true
+                }
               }
             },
             "permissions": [
@@ -646,8 +642,10 @@ jobs:
           {
             "$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
-              "dartnative": {
-                "enabled": false
+              "servers": {
+                "dartnative": {
+                  "enabled": false
+                }
               }
             },
             "permissions": [
@@ -661,6 +659,8 @@ jobs:
           EOF
           fi
 
+          bash .github/scripts/opencode_ci.sh pair-remote
+
       - name: Run OpenCode AI to fix bridge / analyzer / test issues
         if: >-
           (steps.cfg.outputs.is_resume != 'true' && steps.check.outputs.should_run == 'true' && steps.prebuild.outputs.needs_ai == 'true') ||
@@ -672,6 +672,7 @@ jobs:
           DN_LATEST: ${{ steps.check.outputs.dn_latest || steps.resume.outputs.dn_latest }}
           TARGET_DN_RELEASE: ${{ steps.cfg.outputs.target_dn_release }}
           IS_RESUME: ${{ steps.cfg.outputs.is_resume }}
+          EVENT_NAME: ${{ github.event_name }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -692,20 +693,27 @@ jobs:
           - While iterating on a \`DN-PATCH\` in \`tool/d4rtgen_ast.dart\`, check ONLY the specific failing file (\`analyze_files\` MCP tool or \`dn analyze <file>\`) and targeted \`dart run tool/d4rtgen_ast.dart --module <mod>\` instead of repeated full regenerations.
           - Run full \`dart run tool/d4rtgen_ast.dart\` AT MOST ONCE at the end after all \`DN-PATCH\` rules are finalized (do NOT run a second full regeneration just to verify timestamps).
           - Do NOT run the full \`test/\` suite inside OpenCode — run ONLY the specific failing test file(s); the CI workflow runs the full host test suite right after you exit.
-          - Emit at most 2 concise \`[DN_BOT] STEP=fix_and_postfix STATUS=done PCT=85 MSG=<brief summary>\` markers.
           - Write a concise Markdown PR summary to \`.dn_bot_pr_summary.md\` (SDK version, updated plugins, every DN-PATCH/code fix added).
           - Do NOT edit \`opencode.json\`, do NOT commit, push, or create a PR.
           EOF
 
-          python3 .github/scripts/bot_progress.py run-opencode \
-            --model "$OPENCODE_MODEL" \
-            --fallbacks "$OPENCODE_FALLBACKS" \
-            --prompt-file .dn_bot_prompt.txt \
-            --log opencode.log \
-            --events-log opencode.events.jsonl \
-            --idle-timeout 900 \
-            --max-runtime 2400 \
-            --publish-interval 45
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            bash .github/scripts/opencode_ci.sh run-direct \
+              --model "$OPENCODE_MODEL" \
+              --fallbacks "$OPENCODE_FALLBACKS" \
+              --prompt-file .dn_bot_prompt.txt \
+              --max-runtime 2400
+          else
+            python3 .github/scripts/bot_progress.py run-opencode \
+              --model "$OPENCODE_MODEL" \
+              --fallbacks "$OPENCODE_FALLBACKS" \
+              --prompt-file .dn_bot_prompt.txt \
+              --log opencode.log \
+              --events-log opencode.events.jsonl \
+              --idle-timeout 900 \
+              --max-runtime 2400 \
+              --publish-interval 45
+          fi
 
       - name: Verify analyzer and host test suite (post-AI gate)
         id: verify1
@@ -748,6 +756,7 @@ jobs:
         env:
           OPENCODE_MODEL: ${{ steps.opencode-cfg.outputs.model }}
           OPENCODE_FALLBACKS: ${{ steps.opencode-cfg.outputs.fallbacks }}
+          EVENT_NAME: ${{ github.event_name }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -762,19 +771,26 @@ jobs:
           Remember:
           - Any fix to generated `lib/src/interpreter/ast/*.b.dart` files MUST be an alias-agnostic, idempotent DN-PATCH in `tool/d4rtgen_ast.dart` (verify with `--module <mod>` or one full run).
           - Run ONLY the specific failing test file(s) to confirm, then update `.dn_bot_pr_summary.md`.
-          - Emit ONE `[DN_BOT] STEP=fix_and_postfix STATUS=done PCT=88 MSG=<brief summary>` when done.
           - Do NOT touch `opencode.json`, do NOT commit, push, or create a PR.
           EOF
 
-          python3 .github/scripts/bot_progress.py run-opencode \
-            --model "$OPENCODE_MODEL" \
-            --fallbacks "$OPENCODE_FALLBACKS" \
-            --prompt-file .dn_bot_repair_prompt.txt \
-            --log opencode-repair.log \
-            --events-log opencode-repair.events.jsonl \
-            --idle-timeout 900 \
-            --max-runtime 1200 \
-            --publish-interval 45
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            bash .github/scripts/opencode_ci.sh run-direct \
+              --model "$OPENCODE_MODEL" \
+              --fallbacks "$OPENCODE_FALLBACKS" \
+              --prompt-file .dn_bot_repair_prompt.txt \
+              --max-runtime 1200
+          else
+            python3 .github/scripts/bot_progress.py run-opencode \
+              --model "$OPENCODE_MODEL" \
+              --fallbacks "$OPENCODE_FALLBACKS" \
+              --prompt-file .dn_bot_repair_prompt.txt \
+              --log opencode-repair.log \
+              --events-log opencode-repair.events.jsonl \
+              --idle-timeout 900 \
+              --max-runtime 1200 \
+              --publish-interval 45
+          fi
 
       - name: Final verification gate (pass 2)
         id: verify2
@@ -1099,7 +1115,7 @@ jobs:
           retention-days: 30
 
       - name: Upload bot logs and reports
-        if: always() && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
+        if: always() && github.event_name != 'workflow_dispatch' && (steps.cfg.outputs.is_resume == 'true' || steps.check.outputs.should_run == 'true')
         uses: actions/upload-artifact@v4
         with:
           name: dn-release-bot-logs-${{ github.run_id }}

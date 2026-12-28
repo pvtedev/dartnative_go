@@ -97,6 +97,7 @@ jobs:
       DN_BOT_RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
       DN_BOT_STATUS_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
       DN_BOT_STATUS_BRANCH: bot/dn-status
+      DN_BOT_DISABLE_STATUS: "true"
       UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'crazidev/dartnative_go' }}
 
     steps:
@@ -166,7 +167,7 @@ jobs:
           # so feat/dart-conformance-suite doesn't need bot scripts merged into it.
           mkdir -p /tmp/dn-bot-scripts
           git fetch origin main --depth=1 >/dev/null 2>&1 || true
-          for script in bot_progress.py patch_resume.py conformance_triage.py; do
+          for script in bot_progress.py patch_resume.py conformance_triage.py opencode_ci.sh; do
             if [ -f ".github/scripts/${script}" ]; then
               cp ".github/scripts/${script}" "/tmp/dn-bot-scripts/${script}"
             else
@@ -285,7 +286,7 @@ jobs:
               --msg "Triaged ${matching} failures; target filter: ${target_filter}"
           fi
 
-      - name: Install & configure OpenCode CLI
+      - name: Install & configure OpenCode 2 CLI + remote pairing
         id: opencode-cfg
         if: steps.triage.outputs.has_failures == 'true'
         env:
@@ -299,15 +300,8 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          if ! curl -fsSL --retry 3 --retry-all-errors https://opencode.ai/v2/install | bash; then
-            echo "::warning::OpenCode curl installer failed; falling back to npm @opencode/cli."
-            npm install --global @opencode/cli
-          fi
-          if [ -d "$HOME/.opencode/bin" ]; then
-            echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.opencode/bin:$PATH"
-          fi
-          opencode --version
+          bash /tmp/dn-bot-scripts/opencode_ci.sh install
+          export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 
           available_opencode="$(opencode models opencode 2>/dev/null || true)"
           pick_first_match() {
@@ -351,8 +345,10 @@ jobs:
           {
             "$schema": "https://opencode.ai/v2/config.json",
             "mcp": {
-              "dartnative": {
-                "enabled": false
+              "servers": {
+                "dartnative": {
+                  "enabled": false
+                }
               }
             },
             "permissions": [
@@ -364,6 +360,8 @@ jobs:
             ]
           }
           EOF
+
+          bash /tmp/dn-bot-scripts/opencode_ci.sh pair-remote
 
       - name: Create & push work branch before running AI fixer
         id: branch
@@ -380,14 +378,6 @@ jobs:
           git checkout -B "$branch_name"
           git push -u origin "$branch_name"
           echo "branch_name=$branch_name" >> "$GITHUB_OUTPUT"
-
-          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
-            --workflow-type task \
-            --step create_branch \
-            --status done \
-            --pct 20 \
-            --branch "$branch_name" \
-            --msg "Created & pushed branch ${branch_name}"
 
       - name: Run OpenCode AI to fix conformance failures (with periodic snapshots)
         id: ai
@@ -408,14 +398,6 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
-            --workflow-type task \
-            --step run_task \
-            --status started \
-            --pct 25 \
-            --branch "$BOT_BRANCH" \
-            --msg "Running OpenCode conformance fixer on filter: ${TARGET_FILTER}"
-
           cat > .dn_bot_prompt.txt <<EOF
           Load and follow @dart-conformance-fixer.
 
@@ -434,26 +416,13 @@ jobs:
           - Write a concise Markdown summary of your root-cause fixes to \`.dn_bot_pr_summary.md\`.
           EOF
 
-          python3 /tmp/dn-bot-scripts/bot_progress.py run-opencode \
-            --workflow-type task \
+          bash /tmp/dn-bot-scripts/opencode_ci.sh run-direct \
             --model "$OPENCODE_MODEL" \
             --fallbacks "$OPENCODE_FALLBACKS" \
             --prompt-file .dn_bot_prompt.txt \
-            --log opencode.log \
-            --events-log opencode.events.jsonl \
-            --idle-timeout 600 \
             --max-runtime "$MAX_RUNTIME_SEC" \
-            --publish-interval 45 \
             --snapshot-interval 600 \
             --snapshot-branch "$BOT_BRANCH"
-
-          python3 /tmp/dn-bot-scripts/bot_progress.py emit \
-            --workflow-type task \
-            --step run_task \
-            --status done \
-            --pct 75 \
-            --branch "$BOT_BRANCH" \
-            --msg "OpenCode finished conformance repair pass"
 
       - name: Independent full AOT conformance verification & baseline refresh (pass 1)
         id: verify1
@@ -576,16 +545,11 @@ jobs:
           Do NOT run full \`--suite all\`, do NOT edit \`opencode.json\`, and do NOT commit/push.
           EOF
 
-          python3 /tmp/dn-bot-scripts/bot_progress.py run-opencode \
-            --workflow-type task \
+          bash /tmp/dn-bot-scripts/opencode_ci.sh run-direct \
             --model "$OPENCODE_MODEL" \
             --fallbacks "$OPENCODE_FALLBACKS" \
             --prompt-file .dn_bot_repair_prompt.txt \
-            --log opencode-repair.log \
-            --events-log opencode-repair.events.jsonl \
-            --idle-timeout 420 \
-            --max-runtime 600 \
-            --publish-interval 45
+            --max-runtime 600
 
       - name: Final AOT conformance verification (pass 2)
         id: verify2
