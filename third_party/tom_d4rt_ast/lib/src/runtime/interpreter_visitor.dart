@@ -2898,8 +2898,8 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       }
 
       throw D4rtNoSuchMethodError(
-        "Undefined property or method '$memberName' on bridged instance of "
-        "'${bridgedInstance.bridgedClass.name}'."
+        "Class '${bridgedInstance.bridgedClass.name}' has no instance getter "
+        "'$memberName'."
         "${unbridgedMemberSuffix(bridgedInstance.bridgedClass.name, memberName)}",
       );
     } else if (prefixValue is InterpretedRecord) {
@@ -8437,7 +8437,8 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       }
 
       throw UndefinedMemberD4rtException(
-        "Undefined property or method '$propertyName' on bridged instance of '${bridgedInstance.bridgedClass.name}'.",
+        "Class '${bridgedInstance.bridgedClass.name}' has no instance getter "
+        "'$propertyName'.",
         memberName: propertyName,
       );
     } else if (target is InterpretedRecord) {
@@ -11842,6 +11843,10 @@ class InterpreterVisitor extends GeneralizingSAstVisitor<Object?> {
       node,
       _closureEnvironmentForSuper(),
     );
+    final registry = declarationRegistry;
+    if (registry != null) {
+      function.stampDetachedGeneration(registry.generation);
+    }
     // Return the function object itself as the value of the expression
     return function;
   }

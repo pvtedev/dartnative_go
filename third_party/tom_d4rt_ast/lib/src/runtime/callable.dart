@@ -1419,6 +1419,13 @@ class InterpretedFunction implements Callable {
         ),
       );
 
+  /// Records the hot-reload generation that created this detached closure so
+  /// calls made by pre-reload code can be recognised after a reload.
+  void stampDetachedGeneration(int generation) {
+    final code = _detachedCode;
+    if (code != null) code.generation = generation;
+  }
+
   // Constructor for methods
   // [lenientBounds]: see [resolveTypeParameterBounds].
   InterpretedFunction.method(
@@ -1706,8 +1713,9 @@ class InterpretedFunction implements Callable {
     InterpreterVisitor visitor,
     List<Object?> positionalArguments,
     Map<String, Object?> namedArguments,
-    List<RuntimeType>? typeArguments,
-  ) {
+    List<RuntimeType>? typeArguments, {
+    bool skipParameterTypeChecks = false,
+  }) {
     final executionEnvironment = Environment(enclosing: _closure);
 
     // For static methods, add static members of the owner class to the execution environment.
@@ -1951,7 +1959,7 @@ class InterpretedFunction implements Callable {
         // the check. This is the one point every call shape funnels through, so
         // direct, dynamic, method, constructor and closure calls are all
         // covered by the single site.
-        if (argumentProvided) {
+        if (argumentProvided && !skipParameterTypeChecks) {
           valueToDefine = _checkArgumentType(
             executionEnvironment,
             actualParam,
@@ -2802,6 +2810,7 @@ class InterpretedFunction implements Callable {
     // 0.260 runtime tracks its own `D4rtCallStack` for error snapshots, but a
     // guest trace also needs the member/module/current-node triple.
     final previousFunction = visitor.currentFunction;
+    final callerGeneration = previousFunction?.currentCode.generation ?? 0;
     visitor.pushCallFrame(this, initialNode: _body);
     try {
       visitor.currentFunction = this;
@@ -2810,6 +2819,7 @@ class InterpretedFunction implements Callable {
         positionalArguments,
         namedArguments,
         typeArguments,
+        callerGeneration: callerGeneration,
       );
     } catch (error) {
       callStack.recordEscape(error);
@@ -2828,8 +2838,9 @@ class InterpretedFunction implements Callable {
     InterpreterVisitor visitor,
     List<Object?> positionalArguments,
     Map<String, Object?> namedArguments,
-    List<RuntimeType>? typeArguments,
-  ) {
+    List<RuntimeType>? typeArguments, {
+    int callerGeneration = 0,
+  }) {
     // Unbound generative-constructor tear-off (`C.new`, `Check<int>.new`):
     // a direct `C()` call binds a fresh instance before invoking the
     // constructor, but a tear-off value reaches _callImpl unbound and the
@@ -2916,6 +2927,12 @@ class InterpretedFunction implements Callable {
         );
       }
 
+      // A call site compiled in an older hot-reload generation binds
+      // parameters against that old shape; the VM runs the new body without
+      // re-checking parameter types on stale calls, so the body's own
+      // operations fail instead of a binding TypeError.
+      final skipParameterTypeChecks =
+          callerGeneration > 0 && callerGeneration < currentCode.generation;
       final _ExecutionPreparationResult preparationResult;
       try {
         preparationResult = _prepareExecutionEnvironment(
@@ -2923,6 +2940,7 @@ class InterpretedFunction implements Callable {
           positionalArguments,
           namedArguments,
           typeArguments,
+          skipParameterTypeChecks: skipParameterTypeChecks,
         );
       } on _ArityMismatchError {
         final methodName = _name;
