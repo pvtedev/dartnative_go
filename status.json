@@ -1,0 +1,126 @@
+{
+  "schema": "dn-bot-progress/v1",
+  "workflow_type": "release",
+  "run_id": "53151713316",
+  "run_number": "11",
+  "run_url": "https://github.com/pvtedev/dartnative_go/actions/runs/53151713316",
+  "repo": "pvtedev/dartnative_go",
+  "branch": "",
+  "model": "",
+  "status": "running",
+  "progress_pct": 2,
+  "current_step": "sync_upstream",
+  "current_msg": "Syncing main from crazidev/dartnative_go@main",
+  "current_action": "Syncing main from crazidev/dartnative_go@main",
+  "started_at": "2027-01-01T14:27:29Z",
+  "updated_at": "2027-01-01T14:27:29Z",
+  "seq": 1,
+  "pr_url": "",
+  "snapshots": 0,
+  "stats": {
+    "edits": 0,
+    "commands": 0,
+    "reads": 0
+  },
+  "steps": [
+    {
+      "id": "sync_upstream",
+      "label": "Sync upstream main",
+      "status": "started",
+      "pct": 5,
+      "msg": "Syncing main from crazidev/dartnative_go@main",
+      "updated_at": "2027-01-01T14:27:29Z"
+    },
+    {
+      "id": "setup_sdk",
+      "label": "Install latest DartNative SDK",
+      "status": "pending",
+      "pct": 15,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "discover_updates",
+      "label": "Check DN releases & plugins",
+      "status": "pending",
+      "pct": 20,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "setup_opencode",
+      "label": "Configure branch & OpenCode CLI",
+      "status": "pending",
+      "pct": 25,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "upgrade_sdk",
+      "label": "Switch DartNative SDK release",
+      "status": "pending",
+      "pct": 35,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "upgrade_plugins",
+      "label": "Upgrade & resolve plugins",
+      "status": "pending",
+      "pct": 45,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "sync_metadata",
+      "label": "Sync version pins & SUPPORTED_PLUGINS.md",
+      "status": "pending",
+      "pct": 52,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "regen_bridges",
+      "label": "Regenerate AST bridges",
+      "status": "pending",
+      "pct": 68,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "fix_and_postfix",
+      "label": "Fix issues & write DN-PATCH post-fixes",
+      "status": "pending",
+      "pct": 80,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "verify_suite",
+      "label": "Verify dn analyze & host tests",
+      "status": "pending",
+      "pct": 92,
+      "msg": "",
+      "updated_at": ""
+    },
+    {
+      "id": "publish_pr",
+      "label": "Commit & open fork-only PR",
+      "status": "pending",
+      "pct": 100,
+      "msg": "",
+      "updated_at": ""
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "ts": "2027-01-01T14:27:29Z",
+      "kind": "step",
+      "step": "sync_upstream",
+      "status": "started",
+      "pct": 2,
+      "msg": "Syncing main from crazidev/dartnative_go@main"
+    }
+  ]
+}
